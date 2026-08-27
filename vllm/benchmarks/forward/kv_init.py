@@ -78,13 +78,14 @@ def touched_kv_views(
     views = []
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
-        block_size = kv_block_size(group.kv_cache_spec, dcp_size)
+        spec = next(iter(group.distinct_specs))
+        block_size = kv_block_size(spec, dcp_size)
         for tensor in _group_tensors(kv_caches, group, num_blocks):
             dim, factor = _block_dim(tensor, num_blocks)
             for (begin, end), tokens in zip(ranges, scheduled_tokens):
                 first = (
                     begin
-                    if isinstance(group.kv_cache_spec, MambaSpec)
+                    if any(isinstance(x, MambaSpec) for x in group.distinct_specs)
                     else max(begin, end - (-(-tokens // block_size) + 2))
                 )
                 views.append(tensor.narrow(dim, first * factor, (end - first) * factor))
