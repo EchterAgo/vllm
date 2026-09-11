@@ -883,13 +883,18 @@ class SingleTypeKVCacheManager(ABC):
         # The default behavior is to not skip any tokens.
         return 0
 
-    def new_step_starts(self) -> None:
+    def new_step_starts(self, step_seq: int = 0) -> None:
         self.block_pool.new_step_starts()
 
     def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
         """Whether a hit must wait a step because this step's forward fills
         a block this group cannot read in the same step."""
         return False
+
+    def commit_step(self, step_seq: int = 0) -> None:
+        """Notify that the step scheduled in a given pass has committed
+        (its GPU writes have landed)."""
+        return None
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
@@ -1240,7 +1245,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             prefill_end=prefill_end,
         )
 
-    def new_step_starts(self) -> None:
+    def new_step_starts(self, step_seq: int = 0) -> None:
         self.cached_block_ids_this_step.clear()
 
     @classmethod
@@ -2057,7 +2062,17 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval == 0
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
-        if self.prefix_caching:
+        # Mamba checkpoints follow Eagle's global replay boundary.
+        self.drop_eagle_checkpoint_block = False
+        # Publish generation per state hash: a hash is only safe to hit once
+        # the step that scheduled its state write has committed. Replaces the
+        # old cached_blocks_this_step guard, which was cleared at the next
+        # schedule pass and so missed the async-scheduling window where the
+        # publishing step's writes are still in flight.
+        self._hash_publish_step: dict[BlockHashWithGroupId, int] = {}
+        self._sched_step_seq = 0
+        self._committed_step_seq = 0
+        if self.mamba_cache_mode == "align":
             # Mapping from request ID to the index of the block
             # allocated in the previous step
             self.last_state_block_idx: dict[str, int] = {}
@@ -2372,6 +2387,18 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
     ) -> int:
+        if (
+            len(new_computed_blocks) > 0
+            and self._hash_publish_step.get(
+                new_computed_blocks[-1].block_hash, 0
+            )
+            > self._committed_step_seq
+        ):
+            # Mamba can't rely on blocks whose state write has not committed
+            # yet. To put it in the next step, we return num_gpu_blocks + 1 so
+            # that kv_cache_manager will think there is no enough blocks to
+            # allocate now and don't schedule it in the current step.
+            return self.block_pool.num_gpu_blocks + 1
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
@@ -2558,6 +2585,12 @@ class MambaManager(SingleTypeKVCacheManager):
                                 boundary_tokens,
                             )
                         )
+                    if cow_block.block_hash is not None:
+                        # The moved entry is only filled by this step's
+                        # copy, so defer hits on it until this step commits.
+                        self._hash_publish_step[cow_block.block_hash] = (
+                            self._sched_step_seq
+                        )
                 else:
                     self._apply_cow(request_id, block_idx, source_block, cow_block)
                     returned_blocks = [cow_block] + returned_blocks
@@ -2698,6 +2731,12 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
+        # Drop the publish-guard entries for this request's hashes; uncommitted
+        # ones are evicted from the cache by the caller (abort/preemption), so
+        # they must not defer future lookups.
+        for block in self.req_to_blocks.get(request_id, ()):
+            if block.block_hash is not None:
+                self._hash_publish_step.pop(block.block_hash, None)
         return super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
@@ -2731,7 +2770,9 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
-            self._cache_partial_tail_block(request, num_tokens)
+            partial_hash = self._cache_partial_tail_block(request, num_tokens)
+            if partial_hash is not None:
+                self._hash_publish_step[partial_hash] = self._sched_step_seq
             if num_cached_blocks_after > num_cached_blocks_before:
                 blocks = self.req_to_blocks[request.request_id]
                 for idx in range(num_cached_blocks_before, num_cached_blocks_after):
@@ -2742,7 +2783,32 @@ class MambaManager(SingleTypeKVCacheManager):
                     # carry no hash.
                     if block.is_null or block.block_hash is None:
                         continue
+                    self._hash_publish_step[block.block_hash] = self._sched_step_seq
                     self._record_cached_boundary(request.request_id, block)
+
+    def new_step_starts(self, step_seq: int = 0) -> None:
+        super().new_step_starts()
+        if self._pending_prefill_checkpoints:
+            self.block_pool.free_blocks(
+                [blk for _, blk in self._pending_prefill_checkpoints.values()]
+            )
+            self._pending_prefill_checkpoints.clear()
+        if step_seq == 0:
+            # Legacy fence-less caller (tests): reproduce the old
+            # cached_blocks_this_step semantics — guards are effective
+            # within the pass and cleared when the next pass starts.
+            self._hash_publish_step.clear()
+            self._sched_step_seq += 1
+        else:
+            self._sched_step_seq = step_seq
+
+    def commit_step(self, step_seq: int = 0) -> None:
+        self._committed_step_seq = step_seq
+        # Everything still unpublished-after-commit stays guarded; entries at
+        # or below the committed seq are hittable and can be dropped.
+        self._hash_publish_step = {
+            h: g for h, g in self._hash_publish_step.items() if g > step_seq
+        }
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2861,14 +2927,6 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips.clear()
             self._req_hit.clear()
             self._req_tip.clear()
-
-    def new_step_starts(self) -> None:
-        super().new_step_starts()
-        if self._pending_prefill_checkpoints:
-            self.block_pool.free_blocks(
-                [blk for _, blk in self._pending_prefill_checkpoints.values()]
-            )
-            self._pending_prefill_checkpoints.clear()
 
     def _cache_partial_tail_block(
         self,
