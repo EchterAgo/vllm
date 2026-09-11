@@ -1851,7 +1851,11 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
 
 class MambaManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
-    zeroes_new_blocks: ClassVar[bool] = False
+    # fork fix (was: isinstance(MambaSpec) in the zeroing predicate):
+    # reallocated mamba state blocks can be read before fully written
+    # (align-mode null/skipped slots), so record them for worker-side
+    # zeroing despite the upstream default.
+    zeroes_new_blocks: ClassVar[bool] = True
 
     @property
     def has_positionally_stable_blocks(self) -> bool:
@@ -2400,6 +2404,8 @@ class MambaManager(SingleTypeKVCacheManager):
                     max_new_blocks += self.num_speculative_blocks
                 assert num_new_blocks <= max_new_blocks
                 new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                if self._record_new_block_ids:
+                    self.new_block_ids.extend(b.block_id for b in new_blocks)
                 returned_blocks = req_blocks[prev_block_len:]
                 if partial_hit is not None:
                     block_idx, source_block = partial_hit
