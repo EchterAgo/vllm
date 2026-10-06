@@ -201,6 +201,8 @@ def test_request_content_iterator_can_be_rendered_repeatedly(content, stream):
     [("user", "input_text"), ("assistant", "output_text")],
 )
 def test_responses_text_parts_match_chat_text_parts(role, responses_type):
+    # The Responses API carries text in input_text/output_text parts, which are
+    # equivalent to the chat completions text part.
     responses_message = {
         "role": role,
         "content": [{"type": responses_type, "text": "hello"}],
