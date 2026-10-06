@@ -1589,36 +1589,24 @@ class MoRIIOConnectorScheduler:
                 local_block_ids=block_ids,
                 kv_transfer_params=kv_params,
             )
-        if self.mode == MoRIIOMode.READ:
-            new_block_ids_to_zero = scheduler_output.new_block_ids_to_zero
-            if self._failed_read_block_ids_to_zero:
-                # Failed reads left these destinations unzeroed, and the
-                # scheduler may recompute into them.
-                new_block_ids_to_zero = [
-                    *(new_block_ids_to_zero or ()),
-                    *sorted(self._failed_read_block_ids_to_zero),
-                ]
-                self._failed_read_block_ids_to_zero.clear()
-            if new_block_ids_to_zero:
-                # A READ writes every byte of its destination pages, so zeroing
-                # them first adds nothing and races the host-posted reads.
-                # Hybrid READ metadata puts the aligned attention groups first.
-                read_dst_block_ids = {
-                    b
-                    for _, block_ids in self._reqs_need_recv.values()
-                    for group in block_ids[: len(self._attn_group_ids)]
-                    for b in group
-                }
-                meta.unzeroed_read_block_ids = read_dst_block_ids.intersection(
-                    new_block_ids_to_zero
-                )
-                new_block_ids_to_zero = [
-                    b for b in new_block_ids_to_zero if b not in read_dst_block_ids
-                ]
-            scheduler_output.new_block_ids_to_zero = new_block_ids_to_zero
-        meta.order_reads_after_compute_stream = (
-            self._compute_stream_writes_read_destinations(scheduler_output)
-        )
+        if (
+            self.mode == MoRIIOMode.READ
+            and self._has_mamba
+            and scheduler_output.new_block_ids_to_zero
+        ):
+            # Hybrid models zero recycled attention pages that held Mamba state.
+            # Host-submitted READs overwrite these pages and can race zeroing.
+            # Hybrid READ metadata puts the aligned attention groups first.
+            read_dst_block_ids = {
+                b
+                for _, block_ids in self._reqs_need_recv.values()
+                for group in block_ids[: len(self._attn_group_ids)]
+                for b in group
+            }
+            scheduler_output.new_block_ids_to_zero = [
+                [b for b in ids if b not in read_dst_block_ids]
+                for ids in scheduler_output.new_block_ids_to_zero
+            ]
 
         for req_id, (req, block_ids) in self._reqs_need_save.items():
             kv_params = self._req_kv_params.get(req_id, req.kv_transfer_params or {})
