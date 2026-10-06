@@ -113,6 +113,9 @@ def legacy_generic_tail_slots(block_table, query_start_loc, positions):
 def circular_tail_slots(
     slot_mapping, block_table, query_start_loc, positions, num_actual, num_reqs
 ):
+    out_full = torch.full(
+        (slot_mapping.shape[0],), -1, dtype=torch.int64, device=slot_mapping.device
+    )
     return compute_kpool_tail_slot_mapping(
         slot_mapping,
         block_table,
@@ -121,6 +124,7 @@ def circular_tail_slots(
         num_actual,
         num_reqs,
         KPOOL,
+        out_full=out_full,
     )
 
 
@@ -255,7 +259,10 @@ def make_common_metadata(per_req_positions, own_blocks, with_positions=True):
 def make_tail_builder(block_size=KPOOL, max_num_batched_tokens=128):
     builder = object.__new__(KpoolTailMetadataBuilder)
     builder.kv_cache_spec = SimpleNamespace(block_size=block_size)
-    builder.slot_mapping_buffer = torch.empty(max_num_batched_tokens, dtype=torch.int64)
+    # Persistent, address-stable buffer (see compute_kpool_tail_slot_mapping).
+    builder.tail_slot_mapping_buffer = torch.full(
+        (max_num_batched_tokens,), -1, dtype=torch.int64
+    )
     return builder
 
 
@@ -279,12 +286,14 @@ def test_builder_build_uses_circular_mapping():
     )
 
 
-def test_builder_build_falls_back_without_positions():
-    """Capture / dummy builds without positions keep the generic mapping."""
+def test_builder_build_rejects_missing_positions():
+    """Without positions the tail builder must refuse, never fall back:
+    the common mapping addresses the pool-granular indexer cache, and under
+    graph capture a wrong mapping gets baked into the captured kernels."""
     per_req = [list(range(10))]
     cam = make_common_metadata(per_req, [5], with_positions=False)
-    meta = KpoolTailMetadataBuilder.build(make_tail_builder(), 0, cam)
-    assert meta.slot_mapping is cam.slot_mapping
+    with pytest.raises(ValueError, match="positions"):
+        KpoolTailMetadataBuilder.build(make_tail_builder(), 0, cam)
 
 
 def test_builder_updates_draft_mapping():
@@ -441,16 +450,29 @@ def test_triton_mapping_matches_cpu(per_req, own_blocks, num_actual, padded_len)
     bt = make_tail_block_table(own_blocks)
 
     ref = compute_kpool_tail_slot_mapping(
-        slot_mapping, bt, qsl, positions, num_actual, num_reqs, ring_size
+        slot_mapping,
+        bt,
+        qsl,
+        positions,
+        num_actual,
+        num_reqs,
+        ring_size,
+        out_full=torch.full(
+            (padded_len,), -1, dtype=torch.int64, device=slot_mapping.device
+        ),
     )
+    cuda_slot_mapping = slot_mapping.cuda()
     got = compute_kpool_tail_slot_mapping(
-        slot_mapping.cuda(),
+        cuda_slot_mapping,
         bt.cuda(),
         qsl.cuda().to(torch.int32),
         positions.cuda(),
         num_actual,
         num_reqs,
         ring_size,
+        out_full=torch.full(
+            (padded_len,), -1, dtype=torch.int64, device=cuda_slot_mapping.device
+        ),
     )
     torch.testing.assert_close(got.cpu(), ref)
     for req, blk in enumerate(own_blocks):
