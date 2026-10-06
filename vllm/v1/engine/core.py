@@ -355,6 +355,22 @@ class EngineCore:
         if not scheduler_kv_cache_config.kv_cache_groups:
             vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
 
+        # Attach the global per-worker KV bytes/block maximum to every config
+        # (and thus to the scheduler config derived from configs[0] below).
+        # PP stages hold different layer sets, so their local values differ;
+        # shared-memory KV offload sizes its worker slots by this maximum so
+        # every process agrees on one region geometry.
+        if vllm_config.kv_transfer_config is not None:
+            from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (  # noqa: E501
+                compute_worker_kv_bytes_per_block,
+            )
+
+            max_kv_bytes = max(
+                compute_worker_kv_bytes_per_block(cfg) for cfg in worker_configs
+            )
+            for cfg in worker_configs:
+                cfg.max_worker_kv_bytes_per_block = max_kv_bytes
+
         # Workers were started before memory profiling and cache discovery.
         max_model_len_after = vllm_config.model_config.max_model_len
         if max_model_len_after != max_model_len_before:
