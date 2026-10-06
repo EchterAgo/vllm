@@ -72,6 +72,39 @@ def get_sliding_window_size_in_chunks(
     return None
 
 
+def _group_kv_bytes_per_block(group: "KVCacheGroup") -> int:
+    """Total KV bytes one block of this group occupies on the worker."""
+    return sum(spec.page_size_bytes for spec in group.kv_cache_specs.values())
+
+
+def compute_worker_kv_bytes_per_block(
+    kv_cache_config: "KVCacheConfig",
+    selected_groups: "tuple[tuple[int, KVCacheGroup], ...] | None" = None,
+) -> int:
+    """Per-worker KV bytes per block from this worker's kv_cache_config.
+
+    ``selected_groups`` limits the total to the groups an offloading connector
+    actually uses; without it, every group counts.
+    """
+    if kv_cache_config.num_blocks <= 0:
+        return 0
+    groups = (
+        tuple(enumerate(kv_cache_config.kv_cache_groups))
+        if selected_groups is None
+        else selected_groups
+    )
+    if (
+        len(groups) == len(kv_cache_config.kv_cache_groups)
+        and kv_cache_config.hisparse_host_num_blocks is None
+        and kv_cache_config.kv_cache_tensors
+    ):
+        # Every KVCacheTensor describes placement within the same backing
+        # allocation, so its size is the total, not a per-tensor share.
+        total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
+        return total_gpu_kv_bytes // kv_cache_config.num_blocks
+    return sum(_group_kv_bytes_per_block(group) for _, group in groups)
+
+
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
