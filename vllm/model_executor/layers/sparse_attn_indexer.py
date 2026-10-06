@@ -23,6 +23,9 @@ from vllm.config import (
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
+    get_tensor_model_parallel_rank,
+    get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -64,6 +67,7 @@ from vllm.utils.deep_gemm import (
     fp8_fp4_paged_mqa_logits,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
+    is_deep_gemm_supported,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
@@ -81,9 +85,15 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
+    indexer_decode_shard_rows,
+    tp_prefill_row_sharding_supported,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.attention.ops.mqa_logits_triton import (
+    fp8_mqa_logits_triton,
+    fp8_paged_mqa_logits_triton,
+)
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -237,6 +247,55 @@ def _merge_dcp_topk_global(
         score_bits=score_bits,
         id_bits=id_bits,
     )
+
+
+def _all_reduce_decode_topk(
+    topk_indices_buffer: torch.Tensor,
+    num_padded_tokens: int,
+    topk_tokens: int,
+    row_lo: int,
+    row_hi: int,
+    max_index: int,
+) -> torch.Tensor:
+    """Reassemble the decode top-k from every rank's owned rows, under capture.
+
+    A sum-all_reduce over a buffer each rank zeroes outside the rows it owns
+    carries exactly what an all-gather would: every other rank adds exact +0.0
+    to a row, and ``x + 0.0 == x`` for every float, so each row arrives
+    bit-identical to the value its owner computed. Unlike ``all_gatherv`` it
+    needs no per-rank sizes and takes the one-shot custom all-reduce, which is
+    what makes it affordable once per ratio-4 layer inside a full cudagraph.
+
+    The indices ride in float32 because custom all-reduce takes only
+    float32/float16/bfloat16 (`custom_all_reduce.cu`); every integer below
+    2**24 is exact there, against compressed KV positions under 2**16 at this
+    model's 256k context.
+
+    The owned rows are read back out of ``topk_indices_buffer`` rather than
+    from the top-k kernel's output tensor: the kernel scatters only the slots
+    it fills and leaves the rest at the -1 pre-fill, so the buffer, not the
+    kernel, holds the full row.
+
+    The clamp is a no-op on every real index -- each is -1 or a position below
+    ``max_index`` -- and bounds the one case that is not real:
+    ``CustomAllreduce.custom_all_reduce``'s non-capturing warm-up branch
+    returns ``torch.empty_like``, and these values are gathered as KV offsets.
+    That branch is why VLLM_LOCAL_ARGMAX_ALLREDUCE ships off by default;
+    clamping before the result is used as an index is what makes the DSpark
+    fused Markov step safe with the same exchange, and it is what makes this
+    one safe.
+    """
+    scattered = torch.zeros(
+        (num_padded_tokens, topk_tokens),
+        dtype=torch.float32,
+        device=topk_indices_buffer.device,
+    )
+    scattered[row_lo:row_hi] = topk_indices_buffer[row_lo:row_hi, :topk_tokens]
+    reduced = tensor_model_parallel_all_reduce(scattered)
+    topk_indices_buffer[:num_padded_tokens, :topk_tokens] = reduced.clamp_(
+        -1, max_index
+    )
+    return topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
 
 def dcp_gather_kv_rows(
@@ -611,6 +670,111 @@ def should_skip_indexer_scoring(
         and getattr(mla_metadata, "num_decode_tokens", -1) == 0
         and not torch.cuda.is_current_stream_capturing()
     )
+class PrefillRowShard:
+    """One TP rank's contiguous slice of the replicated prefill rows.
+
+    Rows are independent, so each rank scores only its slice and the group
+    exchanges final int32 top-k indices instead of the logits."""
+
+    def __init__(self, num_decode_tokens: int, sizes: list[int], rank: int):
+        self.num_decode_tokens = num_decode_tokens
+        self.sizes = sizes
+        self.start = num_decode_tokens + sum(sizes[:rank])
+        self.stop = self.start + sizes[rank]
+
+    @classmethod
+    def from_metadata(
+        cls, prefill_metadata, num_decode_tokens: int
+    ) -> "PrefillRowShard | None":
+        sizes = getattr(prefill_metadata, "row_shard_sizes", None)
+        if sizes is None:
+            return None
+        return cls(num_decode_tokens, sizes, get_tensor_model_parallel_rank())
+
+    def narrow(self, chunk) -> "tuple[int, int, torch.Tensor, torch.Tensor] | None":
+        """Row window and narrowed causal bounds of ``chunk`` for this rank."""
+        start = max(chunk.token_start, self.start)
+        end = min(chunk.token_end, self.stop)
+        if start >= end:
+            return None
+        lo, hi = start - chunk.token_start, end - chunk.token_start
+        return start, end, chunk.cu_seqlen_ks[lo:hi], chunk.cu_seqlen_ke[lo:hi]
+
+    def exchange_topk(self, topk_buffer: torch.Tensor, width: int) -> None:
+        """Gather per-rank final indices back into global row order."""
+        # The local input must outlive the async PyNCCL gather's enqueued copy.
+        local = topk_buffer[self.start : self.stop, :width].contiguous()
+        end = self.num_decode_tokens + sum(self.sizes)
+        topk_buffer[self.num_decode_tokens : end, :width] = get_tp_group().all_gatherv(
+            local, dim=0, sizes=self.sizes
+        )
+
+
+def _reserve_row_shard_exchange_transient(
+    topk_indices_buffer: torch.Tensor, device: torch.device
+) -> None:
+    """Profiling/dummy runs return before ``exchange_topk`` executes; reserve
+    its worst-case transient so the memory profile accounts for it.
+
+    The exchange stages this rank's contiguous slice and the all_gatherv
+    wrapper allocates the full gathered tensor; each is bounded by the
+    buffer's row capacity times its (tile-padded) width.
+    """
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None:
+        return
+    parallel = cfg.parallel_config
+    if not tp_prefill_row_sharding_supported(
+        cfg,
+        parallel.decode_context_parallel_size,
+        parallel.prefill_context_parallel_size > 1,
+        get_tp_group().world_size,
+    ):
+        return
+    rows, width = topk_indices_buffer.shape[:2]
+    _ = torch.empty(
+        2 * rows * width * topk_indices_buffer.element_size(),
+        dtype=torch.uint8,
+        device=device,
+    )
+
+
+def _apply_prefill_candidates(
+    logits: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    token_start: int,
+    token_end: int,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> None:
+    """Two-level selection (v4.1) on a block of prefill logits rows.
+
+    The candidate source publishes its top blocks; later indexers mask their
+    scores to them. Both run in place before the row top-k, so every logits
+    producer (DeepGEMM or the Triton fallbacks) goes through here.
+    """
+    if candidate_blocks is None:
+        return
+    row_candidates = candidate_blocks[token_start:token_end]
+    if candidate_write:
+        _select_candidate_blocks(
+            logits,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            row_candidates.shape[1],
+            candidate_block_size,
+            row_candidates,
+        )
+    else:
+        _apply_candidate_mask(
+            logits,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            row_candidates,
+            candidate_block_size,
+        )
 
 
 @eager_break_during_capture
@@ -842,6 +1006,12 @@ def sparse_attn_indexer(
     # fill.
     if not skip_topk_buffer_clear:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+    # DeepGEMM availability is constant per process; check once for both branches.
+    use_deep_gemm = is_deep_gemm_supported()
+    if not use_deep_gemm:
+        assert not use_fp4_cache, (
+            "Triton sparse-MLA fallback does not support FP4 KV cache"
+        )
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
@@ -1016,7 +1186,7 @@ def sparse_attn_indexer(
                         )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
-                    else:
+                    elif use_deep_gemm:
                         q_scale_rows, chunk_weights = mqa_logits_mx_inputs(
                             q_slice_cast[rows],
                             q_scale_slice[rows] if q_scale_slice is not None else None,
@@ -1042,6 +1212,21 @@ def sparse_attn_indexer(
                         )
                         if not use_deep_select:
                             logits = as_fp32_logits(logits, row_ends)
+                    else:
+                        # SM80/SM121 Triton fallback (DeepGEMM unavailable).
+                        # Full-width logits: row bounds are the causal offsets.
+                        # Row-window chunking comes from the dense_rows loop.
+                        row_starts = cu_seqlen_ks[rows]
+                        row_ends = cu_seqlen_ke[rows]
+                        use_deep_select = False
+                        logits = fp8_mqa_logits_triton(
+                            q_slice_cast[rows],
+                            (k_quant_cast, k_scale_cast),
+                            prefill_weights[tokens],
+                            cu_seqlen_ks[rows],
+                            cu_seqlen_ke[rows],
+                            clean_logits=False,
+                        )
                     num_rows = logits.shape[0]
                     if candidate_blocks is not None:
                         # Two-level selection (v4.1): the candidate source
@@ -1099,6 +1284,26 @@ def sparse_attn_indexer(
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
+
+            if chunk.shard_row_counts is not None:
+                # TP query-sharding: this rank filled only its own rows of the
+                # chunk. Reassemble the full chunk from every rank's rows.
+                # all_gatherv takes per-rank sizes, so the split need not be
+                # even and no padding row is ever created -- there is nothing
+                # written-but-unread that could carry a wrong index.
+                gathered = get_tp_group().all_gatherv(
+                    topk_indices, dim=0, sizes=chunk.shard_row_counts
+                )
+                # The builder recorded the pre-shard start, so this module
+                # never has to invert the partition arithmetic.
+                chunk_start = chunk.gather_token_start
+                topk_indices_buffer[
+                    chunk_start : chunk_start + gathered.shape[0], :topk_tokens
+                ] = gathered
+
+        if row_shard is not None:
+            # Rows are already fully ranked, so this is a layout gather.
+            row_shard.exchange_topk(topk_indices_buffer, topk_tokens)
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
@@ -1161,14 +1366,38 @@ def sparse_attn_indexer(
         batch_size = padded_q_quant_decode_tokens.shape[0]
         next_n = padded_q_quant_decode_tokens.shape[1]
         num_padded_tokens = batch_size * next_n
-        seq_lens = decode_metadata.seq_lens[:batch_size]
+        # TP query-sharding, decode half: compute only this rank's query groups
+        # and all-reduce the top-k back to the full buffer below. The builder
+        # partitioned this same `batch_size`, so nothing is re-partitioned here.
+        shard_bounds = decode_metadata.shard_bounds
+        group_lo, group_hi = shard_bounds or (0, batch_size)
+        assert 0 <= group_lo < group_hi <= batch_size
+        row_lo, row_hi = indexer_decode_shard_rows(shard_bounds, batch_size, next_n)
+        # Log both outcomes once: a null A/B arm is otherwise indistinguishable
+        # from a shard that never engaged (canon; same as the prefill half).
+        if shard_bounds is not None:
+            logger.info_once(
+                "Indexer decode-sharding ENGAGED: each rank computes its own "
+                "slice of the decode query groups; top-k all-reduced per layer."
+            )
+        else:
+            logger.info_once(
+                "Indexer decode-sharding INACTIVE for this batch shape "
+                "(below VLLM_INDEXER_DECODE_SHARD_MIN_REQS, or ineligible)."
+            )
+        seq_lens = decode_metadata.seq_lens[group_lo:group_hi]
+        block_table = decode_metadata.block_table[group_lo:group_hi]
+        shard_weights = weights[row_lo:row_hi]
+        padded_q_scale = (
+            padded_q_scale[group_lo:group_hi] if padded_q_scale is not None else None
+        )
         # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
         # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
         # the downstream topk kernels accept both 1D and 2D.
         padded_q_quant_cast = (
-            padded_q_quant_decode_tokens.view(torch.int8)
+            padded_q_quant_decode_tokens[group_lo:group_hi].view(torch.int8)
             if use_fp4_cache
-            else padded_q_quant_decode_tokens
+            else padded_q_quant_decode_tokens[group_lo:group_hi]
         )
         if chunk_decode:
             assert decode_metadata.indices is not None
@@ -1223,17 +1452,17 @@ def sparse_attn_indexer(
             logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
                 padded_q_quant_cast,
                 kv_cache,
-                weights[:num_padded_tokens],
+                shard_weights,
                 seq_lens_xpu,
-                decode_metadata.block_table,
+                block_table,
                 decode_metadata.schedule_metadata,
                 decode_width,
             )
-        else:
+        elif use_deep_gemm:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
                 padded_q_quant_cast,
                 padded_q_scale,
-                weights[:num_padded_tokens],
+                shard_weights,
                 logits_dtype,
             )
             logits = fp8_fp4_paged_mqa_logits(
@@ -1241,7 +1470,7 @@ def sparse_attn_indexer(
                 kv_cache,
                 decode_weights,
                 seq_lens,
-                decode_metadata.block_table,
+                block_table,
                 decode_metadata.schedule_metadata,
                 max_model_len=decode_width,
                 logits_dtype=logits_dtype,
@@ -1253,16 +1482,30 @@ def sparse_attn_indexer(
                 topk_backend
             ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
+        else:
+            # SM80/SM121 Triton fallback. Downstream topk reads only up to
+            # `seq_lens`, so size the buffer in the same compressed indexer
+            # coordinate system.
+            logits = fp8_paged_mqa_logits_triton(
+                padded_q_quant_cast,
+                kv_cache,
+                shard_weights,
+                seq_lens,
+                block_table,
+                max_model_len=decode_metadata.max_seq_len,
+                clean_logits=False,
+            )
         num_rows = logits.shape[0]
         if candidate_blocks is not None:
             # Two-level selection (v4.1) on the decode logits; columns are
             # request-local compressed positions. seq_lens is (B, next_n)
             # for native spec decode (per-row effective lens) and (B, 1)
-            # otherwise.
+            # otherwise. Under TP decode-sharding the logits hold only this
+            # rank's rows [row_lo, row_hi), and seq_lens was sliced to match.
             vis = seq_lens.reshape(-1)
             row_repeat = next_n if vis.numel() != num_rows else 1
             vis = vis[:num_rows]
-            decode_candidates = candidate_blocks[:num_rows]
+            decode_candidates = candidate_blocks[row_lo:row_hi]
             if candidate_write:
                 _select_candidate_blocks(
                     logits,
@@ -1287,7 +1530,7 @@ def sparse_attn_indexer(
                     candidate_block_size,
                     row_repeat,
                 )
-        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+        topk_indices = topk_indices_buffer[row_lo:row_hi, :topk_tokens]
 
         # The backend comes from the layer (config is only readable at model
         # construction); dispatchers are cached per backend.
@@ -1311,6 +1554,16 @@ def sparse_attn_indexer(
                 logits_dtype=logits_dtype,
                 num_positions=max_model_len,
                 direct_max_rows=dcp_direct_topk_max_rows,
+            )
+
+        if shard_bounds is not None:
+            topk_indices = _all_reduce_decode_topk(
+                topk_indices_buffer,
+                num_padded_tokens,
+                topk_tokens,
+                row_lo,
+                row_hi,
+                decode_metadata.max_seq_len,
             )
 
         if needs_padded_path:
@@ -1401,6 +1654,7 @@ class SparseAttnIndexer(CustomOp):
         candidate_write: bool = False,
         cache_layout: str | None = None,
         skip_topk_buffer_clear: bool = False,
+        num_heads: int | None = None,
     ):
         super().__init__()
         self.k_cache = k_cache
@@ -1461,11 +1715,49 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
-            raise RuntimeError(
-                "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
-                "the current vLLM environment."
+        # On SM80/SM121 (A100, GB10) DeepGEMM is unavailable — fall back to
+        # the Triton sparse-MLA path. is_deep_gemm_supported() encodes the
+        # SM-arch + has_deep_gemm() gate; if not supported, downgrade the
+        # hard error from upstream to a one-time warning so the indexer
+        # routes through the Triton kernels in `mqa_logits_triton.py`.
+        if current_platform.is_cuda() and not is_deep_gemm_supported():
+            logger.warning_once(
+                "DeepGEMM not supported on this platform; "
+                "using Triton fallback for sparse attention indexer."
             )
+            # Prime the autotune caches (and, as a side effect of the first
+            # launch, the e4m3 decode LUT) here rather than in a warmup hook:
+            # memory profiling captures cudagraphs before any hook runs, and
+            # the autotuner's synchronizing benchmark is illegal under
+            # capture.
+            from vllm.v1.attention.ops.mqa_logits_triton import (
+                warmup_fp8_mqa_logits_triton,
+                warmup_fp8_paged_mqa_logits_triton,
+            )
+
+            if num_heads is None:
+                logger.warning_once(
+                    "SparseAttnIndexer built without num_heads; skipping the "
+                    "Triton indexer autotune priming (first launch must not "
+                    "happen under cudagraph capture)."
+                )
+            elif not use_fp4_cache:
+                device = topk_indices_buffer.device
+                warmup_fp8_mqa_logits_triton(num_heads, head_dim, device)
+                # 64/256 are the V3.2 and V4 indexer kernel block sizes, 128
+                # the V4.1 indexer cache block off SM90; the configured cache
+                # block size covers user-chosen values, which the backends
+                # accept as any MultipleOf(64).
+                block_sizes = {
+                    64,
+                    128,
+                    256,
+                    get_current_vllm_config().cache_config.block_size,
+                }
+                for kernel_block_size in sorted(block_sizes):
+                    warmup_fp8_paged_mqa_logits_triton(
+                        num_heads, head_dim, kernel_block_size, device
+                    )
 
         if vllm_config.kernel_config.enable_jit_warmup:
             from vllm.v1.attention.ops.common import (
@@ -1473,11 +1765,8 @@ class SparseAttnIndexer(CustomOp):
                 _UNPACK_SEQ_TRITON_KERNEL,
             )
 
-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
-            _PACK_SEQ_TRITON_KERNEL.register_warmup(
-                dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
-            )
+            # pack_seq_triton packs fp8 (and MXFP4) queries as raw bytes.
+            _PACK_SEQ_TRITON_KERNEL.register_warmup(dtype=torch.uint8, pad_value=0)
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
