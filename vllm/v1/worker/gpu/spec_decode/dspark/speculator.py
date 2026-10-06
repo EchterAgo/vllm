@@ -30,7 +30,9 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 from typing import Any
 
 import torch
+from torch.profiler import record_function
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -46,6 +48,10 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.markov_argmax import (
+    FusedMarkovSampler,
+    build_fused_markov_sampler,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
@@ -89,6 +95,9 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
+        # Fused Markov chain (greedy vocab-sharded path only); built in
+        # load_draft_model once the head's weights and shard geometry exist.
+        self._fused_markov: FusedMarkovSampler | None = None
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
@@ -173,6 +182,19 @@ class DSparkSpeculator(DFlashSpeculator):
             # The acceptance estimator is not needed when a trained confidence head
             # is available.
             self.use_acceptance_estimator = False
+        # `draft_logits is None` is greedy drafting, which is the only mode the
+        # fused step covers -- it reduces the logit row instead of emitting it.
+        # `_validate_local_argmax_reduction` rejects the other combination
+        # outright, but it runs after this method, so the condition is spelled
+        # out here rather than assumed.
+        if (
+            self.use_local_argmax_reduction
+            and self.draft_logits is None
+            and envs.VLLM_DSPARK_FUSED_MARKOV
+        ):
+            self._fused_markov = build_fused_markov_sampler(
+                model, self.max_num_reqs, self.num_speculative_steps, self.device
+            )
         return model
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -247,6 +269,35 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
+    def _validate_local_argmax_reduction(self) -> None:
+        # DSpark's greedy selection spans the SUM of two vocab-parallel heads
+        # (base draft logits + the Markov transition bias), so it needs a
+        # different pair of hooks than the base class's single get_top_tokens.
+        if not self.use_local_argmax_reduction:
+            return
+        if self.speculative_config.draft_sample_method == "probabilistic":
+            raise ValueError(
+                "use_local_argmax_reduction is not compatible with "
+                "draft_sample_method='probabilistic': verification needs whole "
+                "processed logit rows, which is exactly what the reduction "
+                "avoids materializing."
+            )
+        missing = [
+            name
+            for name in ("compute_draft_logits_shard", "select_draft_token_shard")
+            if not hasattr(self.model, name)
+        ]
+        if missing:
+            raise ValueError(
+                "use_local_argmax_reduction is enabled but DSpark draft model "
+                f"{self.model.__class__.__name__} does not implement "
+                f"{', '.join(missing)}()."
+            )
+        logger.info(
+            "DSpark: vocab-sharded Markov head with local argmax reduction "
+            "(communication: O(2*tp_size) vs O(vocab_size) per draft position)."
+        )
+
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
@@ -266,7 +317,14 @@ class DSparkSpeculator(DFlashSpeculator):
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
+        # Under the local-argmax reduction these are this rank's vocab columns
+        # only, so `vocab_size` below is the shard width -- nothing in this
+        # method reads it as a vocab id.
+        with record_function("dspark::draft_logits"):
+            if self.use_local_argmax_reduction:
+                base_logits = self.model.compute_draft_logits_shard(sample_hidden)
+            else:
+                base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
@@ -322,11 +380,29 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         hidden_by_step = hidden.view(*out_tokens.shape, -1)
         state: torch.Tensor | None = None
+        if self._fused_markov is not None:
+            # Same chain as the loop below, with each step's seven kernels and
+            # three [num_reqs, shard_width] round trips collapsed into one
+            # pass over markov_w2. Writes out_tokens directly.
+            self._fused_markov.sample(
+                out_tokens.shape[0], base_logits, prev, out_tokens
+            )
+            return None
         for i in range(self.num_speculative_steps):
             # Sequential stage: Markov bias from the previously sampled token.
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
                 markov_embeds.append(markov_embed)
+            if self.use_local_argmax_reduction:
+                # Greedy-only (enforced in _validate_local_argmax_reduction):
+                # the argmax over base + bias reduces to one (value, id) pair
+                # per rank, so neither head materializes a full-vocab row.
+                draft_sampled_i = self.model.map_draft_to_target(
+                    self.model.select_draft_token_shard(markov_embed, base_logits[:, i])
+                )
+                self.draft_tokens[:num_reqs, i] = draft_sampled_i
+                prev = draft_sampled_i
+                continue
             bias = self.model.markov_bias(markov_embed)
             logits_i = base_logits[:, i]
             # The kernel rounds the sum to the logits dtype, as `logits + bias`
@@ -496,14 +572,19 @@ class DSparkSpeculator(DFlashSpeculator):
     ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
-        head_hidden = self._run_model(
-            num_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp,
-            cudagraph_runtime_mode,
-        )
-        if self._sharded_sequential_comm is not None:
-            self._sample_sequential_sharded(num_reqs, head_hidden)
-        else:
-            self._sample_sequential(num_reqs, head_hidden)
+        # NOTE: these scopes are host-side, so they only resolve when the step
+        # runs eagerly. Under CUDA-graph replay the whole step is one launch and
+        # the ranges do not reappear -- profile with cudagraphs off to use them.
+        with record_function("dspark::draft_backbone"):
+            head_hidden = self._run_model(
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+        with record_function("dspark::markov_sampling"):
+            if self._sharded_sequential_comm is not None:
+                self._sample_sequential_sharded(num_reqs, head_hidden)
+            else:
+                self._sample_sequential(num_reqs, head_hidden)
