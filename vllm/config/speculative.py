@@ -2004,6 +2004,20 @@ class SpeculativeConfig:
                 "future release."
             )
 
+        if self.draft_token_map is None and (
+            self.draft_token_map_dynamic_rows > 0
+            or self.draft_token_map_quantization is not None
+        ):
+            raise ValueError(
+                "draft_token_map_dynamic_rows and draft_token_map_quantization "
+                "require draft_token_map."
+            )
+
+        if self.draft_token_map is not None and self.method != "mtp":
+            raise ValueError(
+                f"draft_token_map requires method 'mtp', got {self.method!r}."
+            )
+
         if self.rejection_sample_method == "fly":
             if not self.speculator_config.proposes_draft_tokens:
                 raise ValueError(
