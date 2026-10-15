@@ -652,6 +652,11 @@ def test_prefix_hit_is_capped_at_retained_auxiliary_outputs(
     if not external_tokens:
         scheduler.add_request(first)
         scheduler.schedule()
+        # The engine loop pairs every schedule() with an update_from_output()
+        # that commits the step's eager prefix-cache registrations; without it
+        # the fork's uncommitted-free rollback (see test_eager_cache_zombie)
+        # evicts first's blocks and second would see no hit.
+        scheduler.kv_cache_manager.commit_eager_step()
         scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
     connector = _aux_output_connector(scheduler)
     connector.max_cache_hit = Mock(  # type: ignore[method-assign]
@@ -5704,6 +5709,13 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
 
 def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler = object.__new__(Scheduler)
+    # Fork: update_from_output touches the deferred-free/commit-fence
+    # machinery added to Scheduler.__init__; bypass-init tests must set it.
+    scheduler.processed_step_seq = 0
+    scheduler.sched_step_seq = 0
+    import collections as _c
+    scheduler.deferred_frees = _c.deque()
+    scheduler.deferred_loads = {}
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 

@@ -295,6 +295,13 @@ def test_prefix_caching_for_multi_turn():
 
 def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler = object.__new__(AsyncScheduler)
+    # Fork: update_from_output touches the deferred-free/commit-fence
+    # machinery added to Scheduler.__init__; bypass-init tests must set it.
+    scheduler.processed_step_seq = 0
+    scheduler.sched_step_seq = 0
+    import collections as _c
+    scheduler.deferred_frees = _c.deque()
+    scheduler.deferred_loads = {}
     request = create_requests(num_requests=1, num_tokens=1)[0]
     request.structured_output_request = Mock()
     request.structured_output_request.grammar = Mock(spec=StructuredOutputGrammar)

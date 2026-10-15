@@ -2094,6 +2094,10 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            # The block holding each running request's reusable prompt-boundary
+            # state, referenced on the request's behalf until it is freed (see
+            # ``_retain_boundary_block``).
+            self._boundary_blocks: dict[str, KVCacheBlock] = {}
 
     def add_local_computed_blocks(
         self,
@@ -2116,6 +2120,23 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit[request_id] = get_block_hash(
                 new_computed_blocks[-1].block_hash
             )
+        if self.mamba_cache_mode != "align" or not new_computed_blocks:
+            return
+        # A resumed or sibling request takes over a cached state it never
+        # registers itself (a sub-block hit is even CoW-copied out of the
+        # table). Hold the hit state like an own registration; registering
+        # the request's own boundary later replaces the hold. External
+        # computed tokens can skip the whole local hit, in which case the
+        # hit block was neither adopted nor touched.
+        hit_block = new_computed_blocks[-1]
+        req_blocks = self.req_to_blocks[request_id]
+        if (
+            req_blocks
+            and req_blocks[-1] is hit_block
+            and not hit_block.is_null
+            and hit_block.block_hash is not None
+        ):
+            self._retain_boundary_block(request_id, hit_block)
 
     @classmethod
     def find_longest_cache_hit(
@@ -2568,6 +2589,12 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.block_pool.move_block_hashes(source_block, cow_block)
                     self._pending_cow_copies.append((source_block, cow_block))
                     source_block.ref_cnt += 1
+                    if self._boundary_blocks.get(request_id) is source_block:
+                        # The boundary state moves to cow_block with its
+                        # hash; move the request's hold on it as well.
+                        source_block.ref_cnt -= 1
+                        cow_block.ref_cnt += 1
+                        self._boundary_blocks[request_id] = cow_block
                     producer_tail = self._producer_partial_tail_reqs.pop(
                         request_id, None
                     )
@@ -2655,6 +2682,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 is not None
             ):
                 self._record_cached_boundary(request.request_id, block)
+                if ckpt_pos == self._prompt_boundary(request):
+                    # Hold the prompt-boundary state until the request is freed
+                    # so a later turn's hybrid hit cannot lose it to recycling.
+                    self._retain_boundary_block(request.request_id, block)
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
@@ -2705,6 +2736,13 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        # Drop the publish-guard entries for this request's hashes; uncommitted
+        # ones are evicted from the cache by the caller (abort/preemption), so
+        # they must not defer future lookups. Runs before super() pops
+        # req_to_blocks, and on every return path below.
+        for block in self.req_to_blocks.get(request_id, ()):
+            if block.block_hash is not None:
+                self._hash_publish_step.pop(block.block_hash, None)
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
@@ -2731,12 +2769,19 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        # Drop the publish-guard entries for this request's hashes; uncommitted
-        # ones are evicted from the cache by the caller (abort/preemption), so
-        # they must not defer future lookups.
-        for block in self.req_to_blocks.get(request_id, ()):
-            if block.block_hash is not None:
-                self._hash_publish_step.pop(block.block_hash, None)
+            boundary_block = self._boundary_blocks.pop(request_id, None)
+            if boundary_block is not None:
+                blocks = super().pop_blocks_for_free(request_id)
+                if any(block is boundary_block for block in blocks):
+                    # Still in the table (its own entry frees it): just drop
+                    # the hold, it cannot be the last reference.
+                    boundary_block.ref_cnt -= 1
+                    return blocks
+                # Retired from the table, so the hold is the request's only
+                # reference. Callers free in reverse order: list it first so
+                # the single reusable state is the last of the request's
+                # blocks to reach the free queue.
+                return [boundary_block, *blocks]
         return super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
@@ -2775,6 +2820,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 self._hash_publish_step[partial_hash] = self._sched_step_seq
             if num_cached_blocks_after > num_cached_blocks_before:
                 blocks = self.req_to_blocks[request.request_id]
+                prompt_boundary = self._prompt_boundary(request)
                 for idx in range(num_cached_blocks_before, num_cached_blocks_after):
                     block = blocks[idx]
                     # Skip null blocks (skipped mamba states) and blocks that
@@ -2785,6 +2831,10 @@ class MambaManager(SingleTypeKVCacheManager):
                         continue
                     self._hash_publish_step[block.block_hash] = self._sched_step_seq
                     self._record_cached_boundary(request.request_id, block)
+                    if block.block_hash_num_tokens == prompt_boundary:
+                        # Hold the one state block a later turn resumes from
+                        # until the request is freed.
+                        self._retain_boundary_block(request.request_id, block)
 
     def new_step_starts(self, step_seq: int = 0) -> None:
         super().new_step_starts()
@@ -2928,6 +2978,38 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit.clear()
             self._req_tip.clear()
 
+    def _prompt_boundary(self, request: Request) -> int:
+        """The prompt position a later turn can resume this request from: the
+        boundary ``reachable_block_mask`` retains and a prefill checkpoint is
+        keyed at."""
+        return get_reusable_prefix_length(
+            request.num_prompt_tokens,
+            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            alignment_tokens=self.cache_hit_alignment_tokens,
+        )
+
+    def _retain_boundary_block(self, request_id: str, block: KVCacheBlock) -> None:
+        """Hold the request's prompt-boundary state until the request is freed.
+
+        Align mode frees every state below the running one as decode advances
+        and releases a CoW copy once the copy has run, so the one block a later
+        turn can resume from reaches the free queue a step into decode, while
+        the request's attention blocks stay referenced until it finishes. Under
+        allocation pressure the state is recycled first and the next turn's
+        hybrid hit, the minimum over groups, collapses to zero although every
+        attention block of the prompt is still cached. Take a reference on the
+        request's behalf; ``pop_blocks_for_free`` releases it after the
+        request's other blocks.
+        """
+        assert not block.is_null and block.ref_cnt > 0
+        held = self._boundary_blocks.get(request_id)
+        if held is block:
+            return
+        if held is not None:
+            self.block_pool.free_blocks([held])
+        block.ref_cnt += 1
+        self._boundary_blocks[request_id] = block
+
     def _cache_partial_tail_block(
         self,
         request: Request,
@@ -2974,6 +3056,8 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if partial_hash is not None:
             self._record_tip(request.request_id, source_block)
+            if num_tokens == self._prompt_boundary(request):
+                self._retain_boundary_block(request.request_id, source_block)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx

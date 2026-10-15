@@ -2737,7 +2737,9 @@ class Scheduler(SchedulerInterface):
         cached_reqs = scheduler_output.scheduled_cached_reqs
         num_prefill_tokens = 0
         for req_id, num_tokens in num_scheduled_tokens.items():
-            if req_id in new_req_ids or cached_reqs.is_context_phase(req_id):
+            if req_id in new_req_ids or (
+                cached_reqs is not None and cached_reqs.is_context_phase(req_id)
+            ):
                 num_prefill_tokens += num_tokens
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
@@ -4037,7 +4039,10 @@ class Scheduler(SchedulerInterface):
         num_draft_tokens: int,
         num_accepted_tokens: int,
         num_verified_tokens: int,
+        request_id: str | None = None,
     ) -> SpecDecodingStats | None:
+        # request_id is unused here; the Sm80SchedulerMixin override consumes it
+        # for adaptive-k acceptance counts and forwards the rest to this method.
         if not self.collect_stats:
             return None
         if spec_decoding_stats is None:
