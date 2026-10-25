@@ -110,6 +110,14 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
     def on_multi_step_decode_end(self, num_reqs: int) -> None: ...
 
+    def num_draft_steps(self, num_speculative_tokens: int) -> int:
+        """Draft steps to run this round, called after the draft prefill.
+
+        Returning 1 skips the multi-step decode; later draft slots are then
+        left stale and must be overwritten by the caller.
+        """
+        return num_speculative_tokens
+
     @property
     def advance_draft_positions(self) -> bool:
         """Whether each draft step writes a new KV position."""

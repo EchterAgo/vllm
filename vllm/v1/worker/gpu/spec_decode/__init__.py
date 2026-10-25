@@ -29,6 +29,12 @@ def init_speculator(
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
+    if speculative_config.ngram_lookup:
+        from vllm.v1.worker.gpu.spec_decode.mtp.speculator import (
+            NgramMTPSpeculator,
+        )
+
+        return NgramMTPSpeculator(vllm_config, device, req_states)
     speculator_config = speculative_config.speculator_config
     qualname = speculator_config.speculator_class
     if qualname is None:
