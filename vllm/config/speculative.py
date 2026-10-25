@@ -549,6 +549,12 @@ class SpeculativeConfig:
     prompt_lookup_min: int | None = Field(default=None, ge=1)
     """Minimum size of ngram token window when using Ngram proposer. Defaults
     to `prompt_lookup_max` if set, otherwise 5."""
+    ngram_lookup: bool = False
+    """With method='mtp' and a single running request, draft by copying the
+    tokens that followed the last `prompt_lookup_min` to `prompt_lookup_max`
+    tokens (default 12 to 16) where they occur earlier in the context, and
+    skip the MTP decode steps; without a match, or with more requests, draft
+    with MTP alone. Requires Model Runner V2."""
 
     # Alternative drafting strategies
     parallel_drafting: bool | None = None
@@ -1588,6 +1594,23 @@ class SpeculativeConfig:
         """See `SpeculatorConfig.uses_separate_workspace_lane`."""
         return self.speculator_config.uses_separate_workspace_lane
 
+    def _resolve_prompt_lookup_window(self) -> None:
+        if self.prompt_lookup_min is None and self.prompt_lookup_max is None:
+            # TODO(woosuk): Tune these values. They are arbitrarily chosen.
+            self.prompt_lookup_min = self.prompt_lookup_max = 5
+        elif self.prompt_lookup_min is None:
+            self.prompt_lookup_min = self.prompt_lookup_max
+        elif self.prompt_lookup_max is None:
+            self.prompt_lookup_max = self.prompt_lookup_min
+        assert self.prompt_lookup_min is not None
+        assert self.prompt_lookup_max is not None
+        if self.prompt_lookup_min > self.prompt_lookup_max:
+            raise ValueError(
+                f"prompt_lookup_min={self.prompt_lookup_min} must "
+                f"be <= prompt_lookup_max={self.prompt_lookup_max}"
+            )
+
+
     @staticmethod
     def _maybe_override_draft_max_model_len(
         speculative_max_model_len: int | None,
@@ -2003,6 +2026,27 @@ class SpeculativeConfig:
                 "support it always draft in parallel. It will be removed in a "
                 "future release."
             )
+
+        if self.ngram_lookup:
+            if (
+                self.method != "mtp"
+                or self.use_gemma4_mtp()
+                or self.use_multi_module_mtp()
+            ):
+                raise ValueError(
+                    "ngram_lookup is only supported with method='mtp' and a "
+                    "single-module MTP drafter."
+                )
+            if self.enable_adaptive_verification:
+                raise ValueError(
+                    "ngram_lookup is incompatible with enable_adaptive_verification."
+                )
+            if (
+                self.target_parallel_config is not None
+                and self.target_parallel_config.data_parallel_size > 1
+            ):
+                # Skipping draft forwards on one rank would desync the others.
+                raise ValueError("ngram_lookup does not support data parallelism.")
 
         if self.draft_token_map is None and (
             self.draft_token_map_dynamic_rows > 0

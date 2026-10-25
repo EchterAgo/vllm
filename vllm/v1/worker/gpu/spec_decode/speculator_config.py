@@ -230,8 +230,16 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
     def configure(cls, spec: "SpeculativeConfig") -> None:
         from vllm.config import ModelConfig, SpeculativeConfig
 
-        spec.prompt_lookup_max = 0
-        spec.prompt_lookup_min = 0
+        if spec.ngram_lookup:
+            if spec.prompt_lookup_min is None and spec.prompt_lookup_max is None:
+                # Best of 5, 8 and 12 to 16 on SPEED-Bench, Blazedit and a
+                # copy-heavy probe (#60615): a longer match replaces fewer
+                # good MTP drafts with wrong copies.
+                spec.prompt_lookup_min, spec.prompt_lookup_max = 12, 16
+            spec._resolve_prompt_lookup_window()
+        else:
+            spec.prompt_lookup_max = 0
+            spec.prompt_lookup_min = 0
         if spec.model is None:
             return
 

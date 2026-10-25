@@ -250,6 +250,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
             return self.draft_tokens[:num_reqs]
+        num_draft_steps = self.num_draft_steps(num_speculative_tokens)
+        if num_draft_steps <= 1:
+            return self.draft_tokens[:num_reqs]
 
         if self.pcp_manager is not None and not dummy_run:
             self.block_tables.gather_block_tables(
@@ -264,7 +267,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             dp_sync_state,
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
-            num_speculative_tokens,
+            num_draft_steps,
         )
 
         return self.draft_tokens[:num_reqs]
