@@ -12,7 +12,7 @@ import vllm.envs as envs
 from tests.ampere.tuning_rows import table_text, use_rows
 from vllm.utils import ampere_tuning as tuning
 
-CARD = "NVIDIA CMP 170HX"
+CARD = "NVIDIA CMP 170HX 64GB"
 
 
 class _Recorder:
@@ -36,7 +36,7 @@ def fresh(monkeypatch):
 
 
 def test_card_file_name():
-    assert tuning.card_file_name(CARD) == "nvidia-cmp-170hx.toml"
+    assert tuning.card_file_name(CARD) == "nvidia-cmp-170hx-64gb.toml"
     assert tuning.card_file_name("NVIDIA A100-SXM4-80GB") == (
         "nvidia-a100-sxm4-80gb.toml"
     )
@@ -182,7 +182,7 @@ def test_device_table_is_loaded(monkeypatch, fresh):
     monkeypatch.setattr(tuning, "_device_name", lambda: CARD)
     loaded = tuning.table()
     assert loaded.card == CARD
-    assert loaded.source.endswith("nvidia-cmp-170hx.toml")
+    assert loaded.source.endswith("nvidia-cmp-170hx-64gb.toml")
 
 
 def test_tuning_file_overrides_the_card_table(monkeypatch, fresh, tmp_path):
