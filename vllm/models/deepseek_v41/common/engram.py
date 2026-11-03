@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 """Engram: n-gram hash lookups gated into the hyper-connection stream.
 
 Port of the reference `inference/engram.py` + `Engram` /
@@ -59,6 +60,8 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
     mxfp8_scale_bytes,
     mxfp8_scale_offset,
 )
+from vllm.models.deepseek_v41.ampere.sm80_engram import sm80_engram_embedding
+from vllm.models.deepseek_v41.ampere.sm80_engram_projection import project_kv
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
@@ -1776,6 +1779,7 @@ class Engram(nn.Module):
             disable_tp=self.use_sequence_parallel,
         )
 
+    @sm80_engram_embedding
     def _create_embedding(
         self, layout: EngramLayout, layer_hash_index: int
     ) -> ParallelEngramEmbedding:
@@ -1899,10 +1903,7 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
-        if self._batch is not None:
-            kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
-        else:
-            kv = self.wkv(self.embed(hash_ids).flatten(-2))
+        kv = project_kv(self, hash_ids)
         if self._gather_columns is not None:
             kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
