@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 import gc
 import itertools
 from collections import defaultdict
@@ -58,6 +59,7 @@ from vllm.v1.worker.gpu.input_batch import (
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
+from vllm.v1.worker.gpu.ampere import adaptive_k_graphs as sm80_ak
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -180,6 +182,14 @@ class CudaGraphManager:
         }
         # Widest decode query; varlen decode graphs take 1..this many per request.
         self.decode_query_len = max(self.decode_max_reqs)
+        # Load-adaptive K verifies deep drafts only at small batches: one
+        # graph per draft count, each capped at its own request ceiling.
+        if (ak := sm80_ak.decode_query_lens(self)) is not None:
+            _, max_reqs_by_len = ak
+            self.decode_max_reqs = {
+                q: min(m, self.max_num_reqs) for q, m in max_reqs_by_len.items()
+            }
+            self.decode_query_len = max(self.decode_max_reqs)
         self.varlen_decode = varlen_decode
         # DBO supports FULL CUDA graphs only.
         self.ubatch_runner = ubatch_runner

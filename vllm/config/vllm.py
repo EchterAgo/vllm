@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 
 import copy
 import getpass
@@ -627,6 +628,12 @@ class VllmConfig:
             else None
         )
         return bool(mm_config and mm_config.mm_encoder_only)
+
+    # v0.35.0 removed the V1/V2 model-runner switch: the V2 runner
+    # (vllm.v1.worker.gpu.model_runner) is now the only generative runner,
+    # so the flag fork hooks gate on is plain True by default. A field, not
+    # a property: fork tests instantiate the False path explicitly.
+    use_v2_model_runner: bool = True
 
     @property
     def gpu_iteration_timing(self) -> bool:
@@ -1638,6 +1645,12 @@ class VllmConfig:
 
     def __post_init__(self):
         """Verify configs are valid & consistent with each other."""
+        # Ensure the Ampere (sm_80) fork's registrations are in place before
+        # any model/attention/quant selection below resolves them. Idempotent:
+        # a no-op once load_general_plugins() has run in this process.
+        from vllm.ampere_bootstrap import register as _register_ampere
+
+        _register_ampere()
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
 
@@ -2649,6 +2662,15 @@ class VllmConfig:
                     # tier, and each tier needs its own sizes up to the widest
                     # batch running at it.
                     decode_tiers = list(target_query_lens.items())
+
+                    from vllm.v1.spec_decode.ampere.adaptive_k import (
+                        adaptive_k_decode_tiers,
+                    )
+
+                    if tiers := adaptive_k_decode_tiers(
+                        self, default_max_graph_size
+                    ):
+                        max_cudagraph_capture_size, decode_tiers = tiers
 
                     uniform_decode_sizes = sorted(
                         {

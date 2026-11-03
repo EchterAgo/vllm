@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 """A GPU worker class."""
 
 import copy
@@ -143,6 +144,7 @@ from vllm.v1.worker.startup_plan import (
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.gpu.ampere import worker_hooks as sm80
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
@@ -286,6 +288,7 @@ class Worker(WorkerBase):
         # so we have all the information needed for proper trace naming.
         self.profiler: Any | None = None
         self.profiler_config = vllm_config.profiler_config
+        self.use_v2_model_runner = vllm_config.use_v2_model_runner
         self._validate_profiler_config()
 
         # Device handles of the previous step's PP intermediate-tensor send.
@@ -826,53 +829,8 @@ class Worker(WorkerBase):
         # The estimate is a throwaway capture pass; skip it when the flag
         # says its result is not applied.
         cudagraph_memory_estimate = 0
-<<<<<<< HEAD
         may_capture_graphs = (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
-||||||| parent of 6a8a1acfea (worker: split align-context block-table latches)
-        compilation_config = self.vllm_config.compilation_config
-        if (current_platform.is_cuda_alike() or current_platform.is_xpu()) and (
-            compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            or (
-                self.use_v2_model_runner
-                and compilation_config.cudagraph_mm_encoder
-                and not self.model_config.enforce_eager
-            )
-        ):
-            cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
-
-        # Respect the opt-in flag as originally designed.
-        cudagraph_memory_estimate_applied = (
-            cudagraph_memory_estimate
-            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
-            else 0
-=======
-        compilation_config = self.vllm_config.compilation_config
-        if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS and (
-            current_platform.is_cuda_alike() or current_platform.is_xpu()
-        ) and (
-            compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            or (
-                self.use_v2_model_runner
-                and compilation_config.cudagraph_mm_encoder
-                and not self.model_config.enforce_eager
-            )
-        ):
-            # The profiling pass runs initialize_kv_cache twice (a throwaway
-            # minimal KV cache is allocated, captured against, and freed before
-            # the real allocation). Lazily-initialized state that caches raw
-            # device pointers during the throwaway pass (mamba spec-decode ctx,
-            # inductor cudagraph-tree bindings) is left dangling by
-            # _teardown_profiling_state, producing async IMAs on the first real
-            # warmup forward. Only run it when the estimate is actually wanted.
-            cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
-
-        # Respect the opt-in flag as originally designed.
-        cudagraph_memory_estimate_applied = (
-            cudagraph_memory_estimate
-            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
-            else 0
->>>>>>> 6a8a1acfea (worker: split align-context block-table latches)
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
@@ -909,6 +867,7 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate
         )
+        sm80.kv_accounting(self, profile_result)
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -1615,7 +1574,8 @@ class Worker(WorkerBase):
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
         elif forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
-                get_pp_group().irecv_tensor_dict(
+                sm80.hop_recv(self, scheduler_output)
+                or get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
                 )
             )
@@ -1651,10 +1611,10 @@ class Worker(WorkerBase):
         if self._pp_transport is not None:
             self._pp_transport.send(output.tensors, get_pp_group())
         else:
-            # Non-blocking send of the intermediate tensors. The metadata handle
-            # is reaped lazily by the GroupCoordinator; the device handles are
-            # waited at the top of the next step.
-            handles = get_pp_group().isend_tensor_dict(
+            # Non-blocking send; fork hop_send overrides the plain
+            # isend path when the CE-ring PP transport applies.
+            handles = sm80.hop_send(self, scheduler_output, output.tensors)
+            handles = handles or get_pp_group().isend_tensor_dict(
                 output.tensors,
                 all_gather_group=get_tp_group(),
             )
