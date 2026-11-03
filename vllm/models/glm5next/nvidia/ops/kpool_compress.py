@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 """kpool (key-pooling) Triton kernels for the sparse-attention indexer.
 
-The cache stores POOLS (1 entry per `pool_size` consecutive tokens) rather
-than individual tokens. `compress_ratio == pool_size` on the kv_cache_spec
+The cache stores POOLS (1 entry per ``pool_size`` consecutive tokens) rather
+than individual tokens. ``compress_ratio == pool_size`` on the kv_cache_spec
 makes the metadata builder emit pool-granular slot_mapping / seq_lens /
 cu_seq_lens / page_table for free; this file supplies the compress-write
-kernel (replacing `indexer_k_quant_and_cache`) and the pool-level topk
+kernel (replacing ``indexer_k_quant_and_cache``) and the pool-level topk
 helpers (select pools -> expand to tokens -> append tail).
 """
 
@@ -17,9 +18,29 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
+from vllm.v1.attention.ops.fp8_sm80 import (
+    _encode_e4m3fn_u8,
+    native_fp8_cast_supported,
+)
 
 # The GLM-5.3-Flash indexer head dimension is fixed at 128.
 INDEX_HEAD_DIM = 128
+
+# fp8 stores: Hopper+ writes through a float8_e4m3fn pointer (hardware cvt);
+# older devices (Triton rejects fp8e4nv below SM89) get the uint8 byte view of
+# the same tensor and convert in software (see triton_e4m3.py). The wrappers
+# pick the view; the kernels only see FP8_NATIVE.
+
+
+def _fp8_out(t: torch.Tensor) -> torch.Tensor:
+    """View an e4m3fn output as the dtype the kernel can actually store.
+
+    Triton refuses every ``fp8e4nv`` convert below SM89, so on Ampere the
+    kernels encode the byte themselves (``_encode_e4m3fn_u8``) and write it
+    through a uint8 view of the very same buffer. The tensor handed back to
+    callers keeps its float8_e4m3fn dtype either way.
+    """
+    return t if native_fp8_cast_supported() else t.view(torch.uint8)
 
 
 # Hadamard-128 rotation
@@ -67,6 +88,7 @@ def _fwht_quant_kernel(
     sout_ptr,
     n_rows,
     BLOCK_R: tl.constexpr,
+    NATIVE_FP8: tl.constexpr,
 ):
     """Fused Hadamard-128 rotation + per-row absmax FP8 (ue8m0) quant.
 
@@ -103,7 +125,14 @@ def _fwht_quant_kernel(
     scale = tl.exp2(tl.ceil(tl.log2(absmax * (1.0 / 448.0))))
     y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0)
 
-    tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
+    if NATIVE_FP8:
+        tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
+    else:
+        tl.store(
+            qout_ptr + rows[:, None] * 128 + offs[None, :],
+            _encode_e4m3fn_u8(y),
+            mask=rmask[:, None],
+        )
     tl.store(sout_ptr + rows, scale, mask=rmask)
 
 
@@ -111,13 +140,13 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate each 128-wide row by the Hadamard-128 transform, then FP8-quant.
 
     The fused kernel avoids materializing the rotated tensor and uses an exact
-    fp32 `1 / sqrt(128)` scale before block-128 ue8m0 quantization.
+    fp32 ``1 / sqrt(128)`` scale before block-128 ue8m0 quantization.
 
     Args:
-        q: `[rows, 128]` bf16 — one head vector per row.
+        q: ``[rows, 128]`` bf16 — one head vector per row.
 
     Returns:
-        (q_fp8 `[rows, 128]` float8_e4m3fn, scale `[rows, 1]` float32).
+        (q_fp8 ``[rows, 128]`` float8_e4m3fn, scale ``[rows, 1]`` float32).
 
     """
     assert q.ndim == 2 and q.shape[1] == 128, q.shape
@@ -130,7 +159,15 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return q_fp8, q_scale
     BLOCK_R = 32
     grid = (triton.cdiv(n_rows, BLOCK_R),)
-    _fwht_quant_kernel[grid](q, q_fp8, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=2)
+    _fwht_quant_kernel[grid](
+        q,
+        _fp8_out(q_fp8),
+        q_scale,
+        n_rows,
+        BLOCK_R=BLOCK_R,
+        NATIVE_FP8=native_fp8_cast_supported(),
+        num_warps=2,
+    )
     return q_fp8, q_scale
 
 
@@ -164,9 +201,10 @@ def _kpool_softmax_rotate_write_cache_kernel(
     RETURN_COMPRESSED: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    NATIVE_FP8: tl.constexpr,
 ):
     """One program per pool. softmax(slot_score+ape)-weighted sum of slot_k ->
-    Hadamard-128 -> per-vector fp8 absmax quant -> write to cache at `loc`."""
+    Hadamard-128 -> per-vector fp8 absmax quant -> write to cache at ``loc``."""
     row = tl.program_id(0)
     do_write = True
     if HAS_WRITE_MASK:
@@ -247,7 +285,12 @@ def _kpool_softmax_rotate_write_cache_kernel(
             + S_OFFSET_NBYTES_IN_PAGE // 4
             + loc_token_offset_in_page
         )
-        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
+        if NATIVE_FP8:
+            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
+        else:
+            tl.store(
+                buf_fp8_ptr + out_k_offsets, _encode_e4m3fn_u8(quantized), mask=mask
+            )
         if MX_SCALE:
             tl.store(
                 buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
@@ -258,11 +301,18 @@ def _kpool_softmax_rotate_write_cache_kernel(
             tl.store(buf_fp32_ptr + out_s_offset, scale, mask=do_write)
 
     if RETURN_COMPRESSED:
-        tl.store(
-            compressed_k_ptr + row * HEAD_DIM + offs,
-            quantized,
-            mask=offs < HEAD_DIM,
-        )
+        if NATIVE_FP8:
+            tl.store(
+                compressed_k_ptr + row * HEAD_DIM + offs,
+                quantized,
+                mask=offs < HEAD_DIM,
+            )
+        else:
+            tl.store(
+                compressed_k_ptr + row * HEAD_DIM + offs,
+                _encode_e4m3fn_u8(quantized),
+                mask=offs < HEAD_DIM,
+            )
         tl.store(compressed_scale_ptr + row, scale)
 
 
@@ -279,20 +329,20 @@ def kpool_compress_and_write_cache(
     return_compressed: bool = False,
     write_cache: bool = True,
 ):
-    """Compress `pool_size` tokens into one fp8 K and write at `loc`.
+    """Compress ``pool_size`` tokens into one fp8 K and write at ``loc``.
 
     Args:
-        kv_cache: indexer K cache `[num_blocks, block_size, head_dim+4]` uint8.
-        slot_k: `[n_pools, pool_size, head_dim]` bf16 — raw per-token K.
-        slot_score: `[n_pools, pool_size, head_dim]` — per-token gate score.
-        ape: `[pool_size, head_dim]` fp32 — per-slot position bias.
-        loc: `[n_pools]` int64 — flat physical slot per pool.
+        kv_cache: indexer K cache ``[num_blocks, block_size, head_dim+4]`` uint8.
+        slot_k: ``[n_pools, pool_size, head_dim]`` bf16 — raw per-token K.
+        slot_score: ``[n_pools, pool_size, head_dim]`` — per-token gate score.
+        ape: ``[pool_size, head_dim]`` fp32 — per-slot position bias.
+        loc: ``[n_pools]`` int64 — flat physical slot per pool.
         pool_size: Number of tokens compressed into one cache entry.
         head_dim: Indexer head dimension.
-        write_mask: `[n_pools]` bool — pools to write, or None for all.
+        write_mask: ``[n_pools]`` bool — pools to write, or None for all.
         round_scale: Round each fp8 scale down to a power of two.
         return_compressed: Also return the compressed K and scales.
-        write_cache: Write the compressed result into `kv_cache`.
+        write_cache: Write the compressed result into ``kv_cache``.
 
     """
     assert slot_k.ndim == 3
@@ -332,7 +382,7 @@ def kpool_compress_and_write_cache(
             )
         return None
 
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = _fp8_out(buf.view(torch.float8_e4m3fn))
     buf_fp32 = buf.view(torch.float32)
     mx_scale = write_cache and mqa_logits_use_mx_scales()
     # bytes per page (last dim of kv_cache) viewed as uint8
@@ -340,16 +390,19 @@ def kpool_compress_and_write_cache(
     s_offset_nbytes_in_page = page_size * head_dim
 
     if return_compressed:
-        compressed_k = torch.empty(
+        compressed_k_out = torch.empty(
             (slot_k.shape[0], head_dim),
             dtype=torch.float8_e4m3fn,
             device=slot_k.device,
+        )
+        compressed_k = (
+            compressed_k_out if native else compressed_k_out.view(torch.uint8)
         )
         compressed_scale = torch.empty(
             (slot_k.shape[0],), dtype=torch.float32, device=slot_k.device
         )
     else:
-        compressed_k = buf_fp8
+        compressed_k_out = compressed_k = buf_fp8
         compressed_scale = buf_fp32
 
     _kpool_softmax_rotate_write_cache_kernel[(slot_k.shape[0],)](
@@ -360,7 +413,7 @@ def kpool_compress_and_write_cache(
         ape,
         loc,
         write_mask,
-        compressed_k,
+        _fp8_out(compressed_k) if return_compressed else compressed_k,
         compressed_scale,
         slot_k.stride(0),
         slot_k.stride(1),
@@ -379,10 +432,11 @@ def kpool_compress_and_write_cache(
         RETURN_COMPRESSED=return_compressed,
         WRITE_CACHE=write_cache,
         BLOCK_D=triton.next_power_of_2(head_dim),
+        NATIVE_FP8=native_fp8_cast_supported(),
     )
 
     if return_compressed:
-        return compressed_k, compressed_scale
+        return compressed_k_out, compressed_scale
     return None
 
 
@@ -403,12 +457,12 @@ def _kpool_tail_seed_kernel(
     RING: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """Copy token `i`'s raw K + gate into its request's tail ring.
+    """Copy token ``i``'s raw K + gate into its request's tail ring.
 
-    Token `i` is among its request's last KPOOL tokens iff the token KPOOL
+    Token ``i`` is among its request's last KPOOL tokens iff the token KPOOL
     ahead belongs to a different tail block (or is past the batch / padding,
-    slot < 0). `tslot = block * RING + pos % RING`; the destination is
-    `tail[block, {0:K, 1:score}, pos % RING, :]`.
+    slot < 0). ``tslot = block * RING + pos % RING``; the destination is
+    ``tail[block, {0:K, 1:score}, pos % RING, :]``.
     """
     i = tl.program_id(0)
     t = tl.load(tslot_ptr + i).to(tl.int64)
@@ -481,7 +535,7 @@ def _kpool_decode_update_batched_kernel(
     ape_ptr,
     ape_stride_0,
     slot_mapping_ptr,  # [B, NEXT_N] int32
-    positions_ptr,  # [B, NEXT_N] int32
+    positions_ptr,  # [B, NEXT_N] int32 or int64 (truncated to int32 on load)
     NEXT_N,  # runtime token count per request (no .item() needed)
     PAGE_SIZE: tl.constexpr,
     BUF_NUMEL_PER_PAGE: tl.constexpr,
@@ -494,13 +548,14 @@ def _kpool_decode_update_batched_kernel(
     ROUND_SCALE: tl.constexpr,
     MX_SCALE: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    NATIVE_FP8: tl.constexpr,
 ):
     """One program per request; iterates its NEXT_N verify tokens in order.
 
     Replaces the caller's per-token sequential launch loop. The intra-request
     iteration MUST stay in position order: a pool-completion at token t* reads
     the tail-ring slots that tokens t < t* (same request) just stashed in this
-    same invocation. `tl.range` iterates sequentially within the program, so
+    same invocation. ``tl.range`` iterates sequentially within the program, so
     those stashes are visible to the later completion read. Cross-request
     programs are independent (distinct tail blocks). RING >= POOL_SIZE.
     """
@@ -511,7 +566,9 @@ def _kpool_decode_update_batched_kernel(
     for t in tl.range(0, NEXT_N):
         idx = req * NEXT_N + t
         cache_loc = tl.load(slot_mapping_ptr + idx)
-        pos = tl.load(positions_ptr + idx)
+        # A no-op for int32 positions; for int64 it is the int32 cast the
+        # caller used to launch separately.
+        pos = tl.load(positions_ptr + idx).to(tl.int32)
         safe_pos = tl.maximum(pos, 0)
         pos_valid = (cache_loc >= 0) & (pos >= 0)
 
@@ -617,7 +674,14 @@ def _kpool_decode_update_batched_kernel(
                 + S_OFFSET_NBYTES_IN_PAGE // 4
                 + loc_token_offset_in_page
             )
-            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            if NATIVE_FP8:
+                tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            else:
+                tl.store(
+                    buf_fp8_ptr + out_k_offsets,
+                    _encode_e4m3fn_u8(quantized),
+                    mask=dim_mask,
+                )
             if MX_SCALE:
                 tl.store(
                     buf_fp32_ptr.to(tl.pointer_type(tl.int32)) + out_s_offset,
@@ -656,26 +720,26 @@ def kpool_decode_update_and_maybe_write_cache_batched(
     head_dim: int = INDEX_HEAD_DIM,
     round_scale: bool = True,
 ) -> None:
-    """Batched decode-step kpool update for spec verify (`next_n > 1`).
+    """Batched decode-step kpool update for spec verify (``next_n > 1``).
 
     One launch replaces the caller's per-token loop. Inputs are grouped per
-    request: `[num_requests, next_n, ...]`. Each program handles one
-    request's `next_n` tokens in position order (see the kernel docstring for
+    request: ``[num_requests, next_n, ...]``. Each program handles one
+    request's ``next_n`` tokens in position order (see the kernel docstring for
     why ordering is required for pool-completion correctness).
 
-    Plain decode (`next_n == 1`) is handled here too — the kernel collapses
+    Plain decode (``next_n == 1``) is handled here too — the kernel collapses
     to a single-iteration loop.
 
     Args:
-        kv_cache: indexer K cache `[num_blocks, block_size, head_dim+4]` uint8.
-        tail_kv_cache: paged tail cache `[num_blocks, 2, pool_size, head_dim]`
+        kv_cache: indexer K cache ``[num_blocks, block_size, head_dim+4]`` uint8.
+        tail_kv_cache: paged tail cache ``[num_blocks, 2, pool_size, head_dim]``
             bf16 (K at half 0, gate score at half 1).
-        tail_slot_mapping: `[num_requests, next_n]` int32.
-        key: `[num_requests, next_n, head_dim]` bf16.
-        slot_score: `[num_requests, next_n, head_dim]` bf16.
-        ape: `[pool_size, head_dim]` fp32.
-        slot_mapping: `[num_requests, next_n]` int32.
-        positions: `[num_requests, next_n]` int32.
+        tail_slot_mapping: ``[num_requests, next_n]`` int32.
+        key: ``[num_requests, next_n, head_dim]`` bf16.
+        slot_score: ``[num_requests, next_n, head_dim]`` bf16.
+        ape: ``[pool_size, head_dim]`` fp32.
+        slot_mapping: ``[num_requests, next_n]`` int32.
+        positions: ``[num_requests, next_n]`` int32 or int64.
         pool_size: Number of tokens compressed into one cache entry.
         head_dim: Indexer head dimension.
         round_scale: Round each fp8 scale down to a power of two.
@@ -703,7 +767,7 @@ def kpool_decode_update_and_maybe_write_cache_batched(
 
     page_size = kv_cache.shape[1]
     buf = kv_cache
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = _fp8_out(buf.view(torch.float8_e4m3fn))
     buf_fp32 = buf.view(torch.float32)
 
     # The kernel indexes the int tensors as ``req * next_n + t`` (row-major),
@@ -742,6 +806,7 @@ def kpool_decode_update_and_maybe_write_cache_batched(
         ROUND_SCALE=round_scale or mqa_logits_use_mx_scales(),
         MX_SCALE=mqa_logits_use_mx_scales(),
         BLOCK_D=triton.next_power_of_2(head_dim),
+        NATIVE_FP8=native_fp8_cast_supported(),
     )
 
 
@@ -749,7 +814,7 @@ def kpool_decode_update_and_maybe_write_cache_batched(
 
 
 def history_group_budget_for_topk(topk: int, pool_size: int) -> int:
-    """Number of pools to select so that expanding yields `topk` tokens."""
+    """Number of pools to select so that expanding yields ``topk`` tokens."""
     assert topk % pool_size == 0
     return topk // pool_size
 
@@ -804,7 +869,7 @@ def append_tail_to_topk(
 ) -> torch.Tensor:
     """Append non-pooled tail tokens after expanded history tokens.
 
-    `index_kpool_always_select_tail` keeps the (incomplete) trailing pool so
+    ``index_kpool_always_select_tail`` keeps the (incomplete) trailing pool so
     the most recent tokens are always attended to.
     """
     assert topk_result.dtype == torch.int32
@@ -828,7 +893,7 @@ def append_tail_to_topk(
     tail_count = seq_len - tail_start  # in [0, pool_size)
 
     cols = torch.arange(out_cols, device=topk_result.device)[None, :]
-    history_len = tail_start.clamp(max=n_cols)[:, None]
+    history_len = n_cols
     is_history = cols < history_len
     tail_off = cols - history_len
     is_tail = (tail_off >= 0) & (tail_off < tail_count[:, None])
@@ -868,7 +933,6 @@ def _expand_pools_and_append_tail_kernel(
     out_cols,  # topk + pool_size - 1
     POOL_SIZE: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
-    SEQ_OFFSET: tl.constexpr,
     pid_s0,
     out_s0,
 ):
@@ -879,23 +943,21 @@ def _expand_pools_and_append_tail_kernel(
     cols = tile * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
     mask = cols < out_cols
 
-    seq_len = tl.load(seq_lens_ptr + row) + SEQ_OFFSET
+    seq_len = tl.load(seq_lens_ptr + row)
     pool_len = seq_len // POOL_SIZE
     tail_start = pool_len * POOL_SIZE
     tail_count = seq_len - tail_start  # in [0, POOL_SIZE)
-    # The tail follows the selected pools: valid entries must form a prefix.
-    history_len = tl.minimum(tail_start, topk)
 
-    # History region: expand selected pool g = cols // POOL_SIZE.
-    is_history = cols < history_len
+    # History region [0, topk): expand selected pool g = cols // POOL_SIZE.
+    is_history = cols < topk
     g = cols // POOL_SIZE
     o = cols % POOL_SIZE
     pid = tl.load(pool_ids_ptr + row * pid_s0 + g, mask=mask & is_history, other=-1)
     hist_val = (pid * POOL_SIZE + o).to(tl.int32)
     hist_out = tl.where(pid >= 0, hist_val, -1)
 
-    # Tail region: the request's trailing incomplete pool.
-    tail_off = cols - history_len
+    # Tail region [topk, out_cols): the request's trailing incomplete pool.
+    tail_off = cols - topk
     is_tail = (tail_off >= 0) & (tail_off < tail_count)
     tail_val = (tail_start + tail_off).to(tl.int32)
     tail_out = tl.where(is_tail, tail_val, -1)
@@ -908,31 +970,20 @@ def expand_pools_and_append_tail(
     pool_ids: torch.Tensor,
     seq_lens: torch.Tensor,
     pool_size: int,
-    *,
-    seq_offset: int = 0,
-    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fuse `expand_pools_to_tokens` + `append_tail_to_topk` (identity path).
+    """Fuse ``expand_pools_to_tokens`` + ``append_tail_to_topk`` (identity path).
 
-    Produces the same `[rows, topk + pool_size - 1]` int32 output as calling
-    the two functions in sequence when neither `page_table` nor
-    `topk_offsets` is passed — the only path used by the GLM-5.3-Flash indexer.
-    The kernel derives `pool_len = seq_len // pool_size` internally, so the
+    Produces the same ``[rows, topk + pool_size - 1]`` int32 output as calling
+    the two functions in sequence when neither ``page_table`` nor
+    ``topk_offsets`` is passed — the only path used by the GLM-5.3-Flash indexer.
+    The kernel derives ``pool_len = seq_len // pool_size`` internally, so the
     caller no longer needs to precompute it. Replaces ~25 elementwise kernels
     with one Triton launch.
-
-    `seq_lens` may be any integer dtype; `seq_offset` is added to each
-    (positions with `seq_offset=1`). `out` is an int32 `[rows, >= topk +
-    pool_size - 1]` buffer to write into; the result is its leading columns.
     """
     rows, n_groups = pool_ids.shape
     topk = n_groups * pool_size
     out_cols = topk + pool_size - 1
-    if out is None:
-        out = torch.empty((rows, out_cols), dtype=torch.int32, device=pool_ids.device)
-    else:
-        assert out.dtype == torch.int32 and out.shape[1] >= out_cols
-        out = out[:rows, :out_cols]
+    out = torch.empty((rows, out_cols), dtype=torch.int32, device=pool_ids.device)
     BLOCK_COLS = 128
     n_tiles = triton.cdiv(out_cols, BLOCK_COLS)
     _expand_pools_and_append_tail_kernel[(rows, n_tiles)](
@@ -943,7 +994,6 @@ def expand_pools_and_append_tail(
         out_cols,
         POOL_SIZE=pool_size,
         BLOCK_COLS=BLOCK_COLS,
-        SEQ_OFFSET=seq_offset,
         pid_s0=pool_ids.stride(0),
         out_s0=out.stride(0),
     )
