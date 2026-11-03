@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.spec_decode.ampere.speculators import create_speculator as sm80_speculator
 
 # Keep this light: vllm.config imports the speculator configs in this package.
 if TYPE_CHECKING:
@@ -29,6 +31,8 @@ def init_speculator(
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
+    if (speculator := sm80_speculator(vllm_config, device)) is not None:
+        return speculator
     if speculative_config.ngram_lookup:
         from vllm.v1.worker.gpu.spec_decode.mtp.speculator import (
             NgramMTPSpeculator,
