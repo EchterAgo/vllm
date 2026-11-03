@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
@@ -1267,6 +1268,7 @@ class MiMoV2OmniForCausalLM(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant, SupportsEagle3
 ):
     supports_encoder_tp_data = True
+    packed_modules_mapping = MiMoV2FlashForCausalLM.packed_modules_mapping.copy()
 
     packed_modules_mapping = MiMoV2FlashForCausalLM.packed_modules_mapping
 
