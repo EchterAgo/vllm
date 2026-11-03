@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by Morrowmake for CMP 170HX support; see repository history.
 import contextlib
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
@@ -10,6 +11,8 @@ import torch
 
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.distributed.device_communicators.ampere.step_errors import install_output_checks
+from vllm.v1.worker import ampere_failed_inputs as failed_inputs
 from vllm.platforms import current_platform
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -127,6 +130,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        failed_tokens: torch.Tensor | None = None,
+        query_start_loc_np: np.ndarray | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -187,6 +192,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
                     num_sampled=self.num_sampled_tokens_np,
                     num_rejected=async_copy_to_np(sampler_output.num_rejected),
                 )
+            failed_inputs.attach(self, failed_tokens, query_start_loc_np)
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
@@ -238,6 +244,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
             )
+
+        failed_inputs.apply(self)
 
         if self._has_fault is not None and self._has_fault.item():
             mask = get_ep_all2all_manager().query_active_mask()
@@ -329,3 +337,7 @@ def stream(to_stream: torch.Stream, from_stream: torch.Stream):
         yield
     finally:
         torch.accelerator.set_stream(from_stream)
+
+
+
+install_output_checks(AsyncOutput, AsyncPoolingOutput)
