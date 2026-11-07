@@ -22,6 +22,30 @@ class PLEShardOverlap:
     row_count: int
 
 
+def compute_ple_shard_overlap(
+    *,
+    checkpoint_start: int,
+    checkpoint_rows: int,
+    tp_start: int,
+    tp_end: int,
+) -> PLEShardOverlap | None:
+    """Compute the overlap of a checkpoint shard and one TP vocabulary range."""
+    if checkpoint_start < 0 or checkpoint_rows < 0:
+        raise ValueError("checkpoint shard bounds must be non-negative")
+    if tp_start < 0 or tp_end < tp_start:
+        raise ValueError("invalid TP vocabulary range")
+    checkpoint_end = checkpoint_start + checkpoint_rows
+    overlap_start = max(checkpoint_start, tp_start)
+    overlap_end = min(checkpoint_end, tp_end)
+    if overlap_start >= overlap_end:
+        return None
+    return PLEShardOverlap(
+        source_start=overlap_start - checkpoint_start,
+        destination_start=overlap_start - tp_start,
+        row_count=overlap_end - overlap_start,
+    )
+
+
 class PLEVocabParallelEmbedding(VocabParallelEmbedding):
     """Vocab-parallel embedding that accepts checkpoint row shards."""
 
@@ -42,21 +66,11 @@ class PLEVocabParallelEmbedding(VocabParallelEmbedding):
         checkpoint_rows: int,
     ) -> PLEShardOverlap | None:
         """Compute the overlap of a checkpoint shard and one TP vocabulary range."""
-        tp_start = self.shard_indices.org_vocab_start_index
-        tp_end = self.shard_indices.org_vocab_end_index
-        if checkpoint_start < 0 or checkpoint_rows < 0:
-            raise ValueError("checkpoint shard bounds must be non-negative")
-        if tp_start < 0 or tp_end < tp_start:
-            raise ValueError("invalid TP vocabulary range")
-        checkpoint_end = checkpoint_start + checkpoint_rows
-        overlap_start = max(checkpoint_start, tp_start)
-        overlap_end = min(checkpoint_end, tp_end)
-        if overlap_start >= overlap_end:
-            return None
-        return PLEShardOverlap(
-            source_start=overlap_start - checkpoint_start,
-            destination_start=overlap_start - tp_start,
-            row_count=overlap_end - overlap_start,
+        return compute_ple_shard_overlap(
+            checkpoint_start=checkpoint_start,
+            checkpoint_rows=checkpoint_rows,
+            tp_start=self.shard_indices.org_vocab_start_index,
+            tp_end=self.shard_indices.org_vocab_end_index,
         )
 
     def _copy_embedding_shard_(
