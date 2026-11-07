@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by Morrowmake for CMP 170HX support; see repository history.
+# Modified 2026-10-28 by ElectroHobo for the
+# qwen38-flash-next-w4a16-2x-cmp170hx-recipe: the one host copy of the n-gram
+# table can be a file on disk, read through HMM (VLLM_QWEN_PLE_SHARED_PIN=0).
 """Shared Qwen4Exp n-gram embedding storage with device and pinned-host backends.
 
 Both the NVIDIA and AMD Qwen4Exp implementations use these classes so the (large)
@@ -8,6 +11,9 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import fcntl
+import mmap
+import os
 import threading
 from abc import ABC, abstractmethod
 from typing import ClassVar
@@ -60,7 +66,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
-from .ple import PLEVocabParallelEmbedding
+from .ple import PLEVocabParallelEmbedding, compute_ple_shard_overlap
 
 logger = init_logger(__name__)
 
@@ -241,10 +247,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             and quant_config.get_scheme_dict(None, layer_name=prefix) is None
         ):
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
-        if (
-            isinstance(quant_config, INCConfig)
-            and not quant_config.config_parser.resolve(None, prefix).quantized
-        ):
+        # INC (AutoRound) quantizes Linear and MoE weights only; the PLE table is an
+        # embedding and stays BF16 even when block_name_to_quantize covers its layer.
+        if isinstance(quant_config, INCConfig):
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
         # Quark quantizes only Linear and MoE layers; PLE tables stay BF16.
         if isinstance(quant_config, QuarkConfig):
@@ -303,6 +308,17 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
     ) -> None:
         """Copy the ETP-owned rows for `ids` from pinned host memory."""
         row_bytes = layer.embedding_dim * layer.weight.element_size()
+        if layer._hmm_addr is not None:
+            _lookup_ple_embedding_from_hmm_kernel[(ids.numel(),)](
+                layer._hmm_addr,
+                ids,
+                output,
+                row_bytes,
+                layer.shard_indices.org_vocab_start_index,
+                layer.shard_indices.org_vocab_end_index,
+                BLOCK_D=triton.next_power_of_2(row_bytes),
+            )
+            return
         _lookup_ple_embedding_from_pinned_kernel[(ids.numel(),)](
             layer._uva_weight,
             ids,
@@ -576,6 +592,10 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         ids: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
+        if layer._hmm_addr is not None:
+            raise NotImplementedError(
+                "NVFP4 n-gram tables cannot be read from disk "
+                "(VLLM_QWEN_PLE_SHARED_PIN=0); use a tmpfs PLE_SHARED_DIR")
         self.decode_rows(
             layer._uva_weight,
             self._uva_weight_scale,
@@ -702,10 +722,67 @@ def _lookup_ple_embedding_from_pinned_kernel(
     )
 
 
+# Recipe change: one host copy of the table for several servers. With
+# VLLM_QWEN_PLE_SHARED_DIR (a host tmpfs directory mounted at the same path in every
+# container) and VLLM_QWEN_PLE_SHARED_NAME (names the table), the pinned table is a
+# shared mapping of <dir>/<key>.<layer>.<dim>.<dtype>.bin in global row order,
+# registered with CUDA instead of allocated; each ETP rank maps its own row range,
+# so one-card and two-card servers of the same table share it. Loading fills only
+# empty rows and compares filled ones byte for byte, under a file lock, so a server
+# with a different table stops at load instead of changing another server's rows.
+_PLE_SHARED_DIR = os.environ.get("VLLM_QWEN_PLE_SHARED_DIR", "")
+_PLE_SHARED_NAME = os.environ.get("VLLM_QWEN_PLE_SHARED_NAME", "")
+# Recipe change: the table on disk. With VLLM_QWEN_PLE_SHARED_PIN=0 (serve.sh
+# sets it when <dir> is not tmpfs) the shared mapping is not registered: the
+# file is on a disk filesystem, the page cache decides which rows stay in RAM,
+# and the GPU reads the mapping through HMM (open kernel modules with HMM
+# addressing; serve.sh checks).
+_PLE_SHARED_PIN = os.environ.get("VLLM_QWEN_PLE_SHARED_PIN", "1") != "0"
+
+
+@triton.jit
+def _lookup_ple_embedding_from_hmm_kernel(
+    weight_addr,
+    ids_ptr,
+    output_ptr: tl.pointer_type(tl.uint8),  # type: ignore[valid-type]
+    row_bytes,
+    tp_vocab_start,
+    tp_vocab_end,
+    BLOCK_D: tl.constexpr,
+):
+    """As the pinned kernel, reading an unpinned file mapping through HMM.
+
+    The table address comes in as an integer: Triton refuses a tensor whose
+    memory CUDA does not know, but the GPU can read the address itself under
+    HMM, and pages not in the page cache are read from the file by the kernel's
+    fault handling.
+    """
+    weight_ptr = weight_addr.to(tl.pointer_type(tl.uint8))
+    row_id = tl.program_id(0).to(tl.int64)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    offsets = tl.arange(0, BLOCK_D)
+    store_mask = offsets < row_bytes
+    load_mask = store_mask & in_range
+    values = tl.load(
+        weight_ptr + local_idx * row_bytes + offsets,
+        mask=load_mask,
+        other=0,
+    )
+    tl.store(
+        output_ptr + row_id * row_bytes + offsets,
+        values,
+        mask=store_mask,
+    )
+
+
 class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     """PLE table loaded into pinned CPU memory and looked up through UVA."""
 
     supports_prefetch: ClassVar[bool] = True
+    _shared_path: str | None = None
+    _hmm_addr: int | None = None
 
     def __init__(
         self,
@@ -735,8 +812,13 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=reduce_results,
         )
-        if not self.weight.is_meta:
+        if self._shared_path is not None and not _PLE_SHARED_PIN:
+            self._uva_weight = None
+            self._hmm_addr = self.weight.data_ptr()
+            self._lookup_device = torch.device("cuda", torch.cuda.current_device())
+        elif not self.weight.is_meta:
             self._uva_weight = get_accelerator_view_from_cpu_tensor(self.weight)
+            self._lookup_device = self._uva_weight.device
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
         self._prefetch_alloc_lock = threading.Lock()
@@ -755,6 +837,8 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             return torch.empty(
                 num_embeddings, embedding_dim, dtype=dtype, device="meta"
             )
+        if _PLE_SHARED_DIR and _PLE_SHARED_NAME:
+            return self._map_shared_weight(num_embeddings, embedding_dim, dtype)
         return torch.empty(
             num_embeddings,
             embedding_dim,
@@ -762,6 +846,79 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             device="cpu",
             pin_memory=True,
         )
+
+    def _map_shared_weight(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        start = self.shard_indices.org_vocab_start_index
+        if self.shard_indices.added_vocab_end_index != self.shard_indices.added_vocab_start_index:
+            raise ValueError("shared PLE table: added vocabulary is not supported")
+        itemsize = torch.empty(0, dtype=dtype).element_size()
+        row_bytes = embedding_dim * itemsize
+        layer = self.prefix.replace("/", "_") if getattr(self, "prefix", "") else "ple"
+        name = f"{_PLE_SHARED_NAME}.{layer}.{embedding_dim}.{str(dtype).split('.')[-1]}.bin"
+        path = os.path.join(_PLE_SHARED_DIR, name)
+        begin, end = start * row_bytes, (start + num_embeddings) * row_bytes
+        with open(path + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if os.fstat(fd).st_size < end:
+                    os.ftruncate(fd, end)
+                lead = begin % mmap.ALLOCATIONGRANULARITY
+                self._shared_mmap = mmap.mmap(fd, end - begin + lead, offset=begin - lead)
+            finally:
+                os.close(fd)
+        raw = torch.frombuffer(self._shared_mmap, dtype=torch.uint8)
+        if _PLE_SHARED_PIN:
+            rc = torch.cuda.cudart().cudaHostRegister(raw.data_ptr(), raw.numel(), 0)
+            if rc != torch.cuda.cudart().cudaError.success:
+                raise RuntimeError(
+                    f"shared PLE table: cudaHostRegister failed ({rc}) for {path}")
+        self._shared_path = path
+        logger.info("PLE table rows %d-%d mapped from shared %s (%.2f GiB, %s)",
+                    start, start + num_embeddings, path, (end - begin) / 2**30,
+                    "registered" if _PLE_SHARED_PIN else "unpinned, read through HMM")
+        return raw[lead:].view(num_embeddings, row_bytes).view(dtype).view(
+            num_embeddings, embedding_dim)
+
+    def weight_loader(
+        self,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        checkpoint_start: int | None = None,
+    ) -> None:
+        weight = getattr(self, "weight", None)
+        if self._shared_path is None or weight is None or param.data_ptr() != weight.data_ptr():
+            super().weight_loader(param, loaded_weight, checkpoint_start)
+            return
+        overlap = compute_ple_shard_overlap(
+            checkpoint_start=0 if checkpoint_start is None else checkpoint_start,
+            checkpoint_rows=loaded_weight.shape[0],
+            tp_start=self.shard_indices.org_vocab_start_index,
+            tp_end=self.shard_indices.org_vocab_end_index,
+        )
+        if overlap is None:
+            return
+        source = loaded_weight.narrow(0, overlap.source_start, overlap.row_count).to(
+            device="cpu", dtype=param.dtype)
+        target = param.data.narrow(0, overlap.destination_start, overlap.row_count)
+        src_rows = source.contiguous().view(torch.uint8).view(overlap.row_count, -1)
+        dst_rows = target.view(torch.uint8).view(overlap.row_count, -1)
+        with open(self._shared_path + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            empty = ~dst_rows.any(dim=1)
+            if bool(empty.all()):
+                dst_rows.copy_(src_rows)
+            elif bool(empty.any()):
+                dst_rows[empty] = src_rows[empty]
+            if not torch.equal(dst_rows, src_rows):
+                raise ValueError(
+                    f"shared PLE table {self._shared_path} holds different rows than this "
+                    "checkpoint; use another VLLM_QWEN_PLE_SHARED_NAME")
 
     def _lookup(
         self,
@@ -826,14 +983,14 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
                             "eagerly, before cudagraph capture"
                         )
                     self._prefetch_stream = torch.cuda.Stream(
-                        device=self._uva_weight.device
+                        device=self._lookup_device
                     )
                     buffer = torch.empty(
                         self._prefetch_rows,
                         self._num_ngram_heads,
                         self.embedding_dim,
                         dtype=self.embedding_method.lookup_dtype(self),
-                        device=self._uva_weight.device,
+                        device=self._lookup_device,
                     )
                     self._prefetch_buffer = buffer
         prefetch_stream = self._prefetch_stream
