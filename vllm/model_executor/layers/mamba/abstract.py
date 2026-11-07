@@ -163,6 +163,15 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
+    # RecoverSSM (VLLM_GDN_RECOVER) keeps one GDN state per request and replays
+    # accepted tokens after sampling, so it reserves no per-draft-token slots
+    # either. Checked model-wide here -- the single source every Mamba backend
+    # and get_kv_cache_config read -- so all Mamba groups agree on one count
+    # (the spec-decode GPU context requires a shared speculative count).
+    from vllm.models.qwen4_exp.ampere.ops.gdn.recover import gdn_recover_enabled
+
+    if gdn_recover_enabled(vllm_config):
+        return 0
     return vllm_config.num_spec_tokens_for_verification
 
 

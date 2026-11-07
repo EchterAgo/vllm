@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     VLLM_MOE_DECODE_ROUTE_V2: bool = False
     VLLM_AMPERE_KDA_FOLD: bool = False
     VLLM_AMPERE_KDA_RECOVER_OFF: bool = False
+    VLLM_GDN_RECOVER: bool = False
     VLLM_FLA_PIN_AUTOTUNE: bool = False
     VLLM_FLA_AUTOTUNE_SKIP_SPILLING: bool = False
     VLLM_AMPERE_DECODE_IDX_GLUE: bool = False
@@ -399,6 +400,15 @@ FORK_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_AMPERE_KDA_RECOVER_OFF": lambda: bool(
         int(os.getenv("VLLM_AMPERE_KDA_RECOVER_OFF", "0"))
     ),
+    # sm_80 RecoverSSM for the Qwen4Exp GDN path
+    # (vllm/models/qwen4_exp/ampere/ops/gdn/recover.py): one GDN state per
+    # request, accepted tokens replayed after sampling, instead of one state
+    # per draft position. Needs the _gdn_recover_C verify extension and a
+    # configuration its gate accepts (Qwen4Exp arch, K<=7 speculative tokens,
+    # PP1, K=V=128 heads, HV/H in (1,2,3,4,8), mamba cache align/none,
+    # VLLM_GDN_DECODE_KERNEL=cuda, sm_80); anywhere the gate is closed it
+    # stays off and keeps per-position state. Off by default.
+    "VLLM_GDN_RECOVER": lambda: bool(int(os.getenv("VLLM_GDN_RECOVER", "0"))),
     # Pin every @triton.autotune'd kernel of the vendored flash-linear-attention
     # ops and the GLM-5 KDA chunked-prefill kernels to ONE config per autotune
     # key on sm_80 (table in
