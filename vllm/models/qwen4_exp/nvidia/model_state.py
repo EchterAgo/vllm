@@ -27,6 +27,21 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        # RecoverSSM for the GDN layers
+        # (vllm/models/qwen4_exp/ampere/ops/gdn/recover.py): commit the accepted
+        # tokens after sampling. The base leaves self.recoverssm None unless
+        # use_kda_recoverssm is set; the GDN recover turns it on for Qwen4Exp.
+        if self.recoverssm is None:
+            from vllm.models.qwen4_exp.ampere.ops.gdn.recover import (
+                gdn_recover_enabled,
+            )
+
+            if gdn_recover_enabled(vllm_config):
+                from vllm.v1.worker.gpu.model_states.recoverssm import (
+                    RecoverSSMState,
+                )
+
+                self.recoverssm = RecoverSSMState()
         config = self.model_config.hf_text_config
         has_ple_layers = bool(config.ple_layer_ids)
         pp_group = get_pp_group()

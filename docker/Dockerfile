@@ -695,6 +695,23 @@ RUN --mount=type=cache,target=/root/.cache/torch_extensions \
             --build-dir /root/.cache/torch_extensions/ampere_marlin; \
     else echo "Skipping _ampere_marlin_C"; fi
 
+# GDN RecoverSSM record verify (ElectroHobo W4A16 recipe):
+# vllm/models/qwen4_exp/ampere/ops/gdn/_gdn_recover_C.abi3.so, soft-loaded when
+# VLLM_GDN_RECOVER=1. Built here, not at first boot: the runtime image carries
+# only a partial CUDA toolkit (no cusparse.h & friends that torch's
+# CUDAContext.h pulls in), so a JIT build there fails; this stage has the full
+# devel toolkit, exactly where _exl3_C and _ampere_marlin_C are built.
+ARG VLLM_BUILD_GDN_RECOVER=true
+RUN --mount=type=cache,target=/root/.cache/torch_extensions \
+    set -e; \
+    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_GDN_RECOVER}" = "true" ]; then \
+        echo "Building _gdn_recover_C (sm_80)..." && \
+        mkdir -p /workspace/ampere-exts/gdn_recover && \
+        python3 csrc/gdn/build_standalone.py \
+            --out /workspace/ampere-exts/gdn_recover \
+            --build-dir /root/.cache/torch_extensions/gdn_recover; \
+    else echo "Skipping _gdn_recover_C"; fi
+
 # Copy extension wheels from extensions-build stage for later use
 COPY --from=extensions-build /tmp/ep_kernels_workspace/dist /tmp/ep_kernels_workspace/dist
 
@@ -1101,7 +1118,15 @@ RUN set -e; \
     PLATLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"; \
     src=/tmp/ampere-exts/ampere_marlin/_ampere_marlin_C.abi3.so; \
     dst="$PLATLIB/vllm/model_executor/layers/fused_moe/experts/ampere_marlin"; \
-    if [ -f "$src" ]; then mkdir -p "$dst" && cp "$src" "$dst/" && echo "installed $dst/_ampere_marlin_C.abi3.so"; else echo "skipped _ampere_marlin_C (not built)"; fi; \
+    if [ -f "$src" ]; then mkdir -p "$dst" && cp "$src" "$dst/" && echo "installed $dst/_ampere_marlin_C.abi3.so"; else echo "skipped _ampere_marlin_C (not built)"; fi
+
+# GDN RecoverSSM record verify (gated by VLLM_GDN_RECOVER; absent -> RecoverSSM
+# stays off, one GDN state per draft position as upstream).
+RUN set -e; \
+    PLATLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"; \
+    src=/tmp/ampere-exts/gdn_recover/_gdn_recover_C.abi3.so; \
+    dst="$PLATLIB/vllm/models/qwen4_exp/ampere/ops/gdn"; \
+    if [ -f "$src" ]; then mkdir -p "$dst" && cp "$src" "$dst/" && echo "installed $dst/_gdn_recover_C.abi3.so"; else echo "skipped _gdn_recover_C (not built)"; fi; \
     rm -rf /tmp/ampere-exts
 
 # Expose the Rust frontend bundled in the wheel on the container's PATH.

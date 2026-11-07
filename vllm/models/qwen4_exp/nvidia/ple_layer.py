@@ -106,6 +106,16 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             state_len=self.conv_state_len
         )
         self.num_spec_tokens = vllm_config.num_speculative_tokens
+        # RecoverSSM for the GDN layers
+        # (vllm/models/qwen4_exp/ampere/ops/gdn/recover.py): no draft-position
+        # pages here either, and in align mode (prefix caching) this layer's
+        # conv windows are compacted at commit as the GDN ones are.
+        from vllm.models.qwen4_exp.ampere.ops.gdn.recover import gdn_recover_enabled
+
+        self._gdn_recover = gdn_recover_enabled(vllm_config)
+        self._ple_recover = (
+            self._gdn_recover and cache_config.mamba_cache_mode == "align"
+        )
         self.activation = "silu"
         self.ple_embedding = Qwen4ExpNGramEmbedding(
             config,
@@ -184,6 +194,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         return True
 
     def get_attn_backend(self) -> type[PleShortConvAttentionBackend]:
+        if self._ple_recover:
+            from vllm.models.qwen4_exp.ampere.ops.gdn.recover import (
+                QwenPLERecoverAttentionBackend,
+            )
+
+            return QwenPLERecoverAttentionBackend
         return PleShortConvAttentionBackend
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
@@ -204,6 +220,13 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec = super().get_kv_cache_spec(vllm_config)
+        # RecoverSSM for the GDN layers
+        # (vllm/models/qwen4_exp/ampere/ops/gdn/recover.py): every mamba group
+        # must share one num_speculative_blocks, and this conv state rolls back
+        # inside its own window (ple_conv reads state column 0 only), so it
+        # needs no draft-position pages either.
+        if spec is not None and self._gdn_recover:
+            spec = replace(spec, num_speculative_blocks=0)
         # The scheduler takes internal checkpoints only when every Mamba layer
         # can export them.
         if (
