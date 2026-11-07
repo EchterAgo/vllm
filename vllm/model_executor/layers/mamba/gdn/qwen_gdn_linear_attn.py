@@ -974,6 +974,31 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+        # RecoverSSM (vllm/models/qwen4_exp/ampere/ops/gdn/recover.py,
+        # VLLM_GDN_RECOVER=1): one GDN state per request; the verify records
+        # each token and the commit replays the accepted ones after sampling.
+        self._gdn_recover = False
+        if self.speculative_config is not None:
+            from vllm.models.qwen4_exp.ampere.ops.gdn.recover import (
+                gdn_recover_enabled,
+                init_layer_recover,
+            )
+
+            if gdn_recover_enabled(vllm_config):
+                init_layer_recover(self, vllm_config, config, prefix)
+
+    def get_attn_backend(self):
+        if self._gdn_recover:
+            from vllm.models.qwen4_exp.ampere.ops.gdn.recover import (
+                QwenGDNRecoverAttentionBackend,
+            )
+
+            return QwenGDNRecoverAttentionBackend
+        return super().get_attn_backend()
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return self._checkpoint_alignment
+
     @staticmethod
     def _replayssm_unsupported_reason(
         vllm_config: VllmConfig, beta_scale: float = 1.0
@@ -990,6 +1015,22 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return f"requires --replayssm-buffer-len <= {GDN_MAX_BUFFER_LEN}"
         return None
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        spec = super().get_kv_cache_spec(vllm_config)
+        # RecoverSSM (vllm/models/qwen4_exp/ampere/ops/gdn/recover.py): the
+        # recovery records replace the draft-position state pages.
+        if self._gdn_recover and spec is not None:
+            spec = replace(spec, num_speculative_blocks=0)
+        if not self._exports_checkpoints or not isinstance(spec, MambaSpec):
+            return spec
+        # FlashInfer emits states at one stride for the whole batch, the gcd of
+        # the offsets; keeping every offset on the prefix-cache grid keeps that
+        # stride a multiple of the grid, which bounds the states emitted.
+        return replace(
+            spec,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=get_mamba_prefill_checkpoint_grid(vllm_config),
+        )
     def _aiter_fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
     ) -> str | None:
@@ -2068,7 +2109,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
+                max_query_len=(
+                    self.num_spec + 1
+                    if self._gdn_recover
+                    else spec_state_indices_tensor.size(-1)
+                ),
                 validate_data=False,
             )
 
@@ -2205,7 +2250,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if spec_sequence_masks is not None and self._gdn_recover:
+            from vllm.models.qwen4_exp.ampere.ops.gdn.recover import record_verify
+
+            n_spec = attn_metadata.num_spec_decodes
+            core_attn_out_spec = torch.empty(
+                mixed_qkv_spec.shape[0], self.num_v_heads // self.tp_size,
+                self.head_v_dim, dtype=mixed_qkv_spec.dtype,
+                device=mixed_qkv_spec.device,
+            )
+            record_verify(
+                self, mixed_qkv_spec, a_spec, b_spec,
+                spec_state_indices_tensor[:n_spec],
+                spec_query_start_loc[: n_spec + 1], core_attn_out_spec,
+            )
+            core_attn_out_spec = core_attn_out_spec.unsqueeze(0)
+            last_recurrent_state = None
+        elif spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -2785,7 +2846,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_state_indices=state_indices[:num_requests, 0],
             num_accepted_tokens=num_accepted_tokens[:num_requests],
             query_start_loc=cu_seqlens[: num_requests + 1],
-            max_query_len=state_indices.size(1),
+            max_query_len=(
+                self.num_spec + 1 if self._gdn_recover else state_indices.size(1)
+            ),
             validate_data=False,
         )
         self._forward_core_decode_spec_post_conv_fused_norm(
@@ -2814,6 +2877,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
+        if self._gdn_recover:
+            from vllm.models.qwen4_exp.ampere.ops.gdn.recover import record_verify
+
+            record_verify(
+                self, mixed_qkv, a, b, state_indices[:num_requests],
+                cu_seqlens[: num_requests + 1], core_attn_out,
+                output_gate=output_gate,
+            )
+            return
         fused_mtp_decode_impl()(
             mixed_qkv=mixed_qkv,
             a=a,
