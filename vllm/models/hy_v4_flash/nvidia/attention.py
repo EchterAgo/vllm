@@ -40,6 +40,11 @@ class HYV4FlashAttention(HYV4MLAAttention):
     q_b_proj: ColumnParallelLinear
     fused_qkv_a_proj: MergedColumnParallelLinear
     linear_gate: ColumnParallelLinear
+    # Device-specific parts, replaced by the SM8x route in `..ampere`.
+    capability_majors: tuple[int, ...] = (9, 10, 12)
+    compressed_indexer_cls: type[nn.Module] = FlashCompressedIndexer
+    sparse_backend_cls: type[AttentionBackend] = FlashSparseBackend
+    swa_backend_cls: type[AttentionBackend] = FlashSWABackend
 
     def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
         nn.Module.__init__(self)
@@ -79,17 +84,17 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
         capability = current_platform.get_device_capability()
-        if capability is None or capability.major not in (9, 10, 12):
-            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
-        sparse_backend: type[AttentionBackend]
-        swa_backend: type[AttentionBackend]
+        if capability is None or capability.major not in self.capability_majors:
+            raise NotImplementedError(
+                "Flash MLA requires Hopper or Blackwell data-center GPUs"
+            )
+        sparse_backend = self.sparse_backend_cls
+        swa_backend = self.swa_backend_cls
         if capability.major == 12:
             # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
             from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
 
             sparse_backend, swa_backend = FlashSM120SparseBackend, FlashSM120SWABackend
-        else:
-            sparse_backend, swa_backend = FlashSparseBackend, FlashSWABackend
         if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
             raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")
         if (
@@ -169,7 +174,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
                 config.sliding_window, topk_indices_buffer, f"{prefix}.attn"
             )
             if self.is_window_layer
-            else FlashCompressedIndexer(
+            else self.compressed_indexer_cls(
                 vllm_config, self.config, topk_indices_buffer, f"{prefix}.indexer"
             )
         )
