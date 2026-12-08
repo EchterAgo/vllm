@@ -14,30 +14,58 @@ Upstream files call in from three places:
   :func:`max_concurrency_for_kv_cache_config`, which charges a spec's
   speculative scratch (:func:`speculative_scratch_bytes`) once per running
   request instead of once per resident request.
-- ``MambaSpec.max_memory_usage_bytes`` adds the align-mode in-flight states
-  (:func:`inflight_state_blocks`).
+- :func:`inflight_state_blocks` adds the align-mode in-flight states to that
+  scratch charge for prefix-caching (align-mode) Mamba groups.
+
+Ported to the v0.35 data model: cache *kind* is now the group's manager
+(``KVCacheGroup.manager_cls`` + ``ManagerConfig.params``) rather than the
+spec's subclass (``SlidingWindowSpec``/``CircularBufferSpec`` are gone;
+``UniformTypeKVCacheSpecs`` is replaced by the group's per-layer
+``kv_cache_specs`` dict), and align mode is
+``MambaManager.Params.enable_prefix_caching`` (upstream removal #63830; see
+:func:`vllm.v1.core.ampere_compat.mamba_cache_mode_of` for the config-level
+view).
 """
 
 import math
 from collections import defaultdict
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from vllm import envs
-from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.ampere_compat import mamba_cache_mode_of
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 logger = init_logger(__name__)
+
+# ``SpeculativeConfig.use_eagle()`` (v0.34, removed upstream): the methods
+# whose drafter reads the target's hidden states. Kept verbatim so the
+# drafter refit below gates exactly as before on the same configs.
+_EAGLE_FAMILY_METHODS = ("eagle", "eagle3", "mtp", "dflash", "dspark")
+
+
+def _managers():
+    """The `SingleTypeKVCacheManager` subclasses this module classifies by.
+
+    Imported lazily: ``single_type_kv_cache_manager`` imports
+    ``kv_cache_utils``, which imports this module eagerly, so a top-level
+    import would close an import cycle on a half-initialized module.
+    """
+    from vllm.v1.core import single_type_kv_cache_manager as m
+
+    return m
 
 
 # --------------------------------------------------------------------------
@@ -46,10 +74,10 @@ logger = init_logger(__name__)
 
 
 def fit_packed_kv_cache_groups(
-    vllm_config: VllmConfig,
+    vllm_config: "VllmConfig",
     kv_cache_spec: dict[str, KVCacheSpec],
-    kv_cache_groups: list[KVCacheGroupSpec],
-) -> list[KVCacheGroupSpec]:
+    kv_cache_groups: list[KVCacheGroup],
+) -> list[KVCacheGroup]:
     """Refit packed KV cache groups of an MLA + Mamba hybrid model.
 
     In a block-outermost layout every group draws block ids from one pool and
@@ -70,7 +98,7 @@ def fit_packed_kv_cache_groups(
     :func:`_fit_state_groups`). Groups of any other model are returned
     unchanged.
     """
-    if not _is_mla_mamba_hybrid(kv_cache_spec):
+    if not _is_mla_mamba_hybrid(kv_cache_groups):
         return kv_cache_groups
     pp_size = _pipeline_parallel_size(vllm_config)
     if pp_size == 1 and not any(_is_drafter_group(g) for g in kv_cache_groups):
@@ -89,7 +117,7 @@ def fit_packed_kv_cache_groups(
     return groups
 
 
-def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
+def _pipeline_parallel_size(vllm_config: "VllmConfig") -> int:
     """Pipeline stages of the config; one when it has no parallel settings.
 
     get_kv_cache_groups reads only the config fields its grouping needs and
@@ -101,51 +129,85 @@ def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
     return parallel_config.pipeline_parallel_size
 
 
-def _is_mla_mamba_hybrid(kv_cache_spec: dict[str, KVCacheSpec]) -> bool:
+def _is_mla_mamba_hybrid(kv_cache_groups: list[KVCacheGroup]) -> bool:
     """MLA attention + Mamba state layers, optionally with circular-buffer
-    tails and a drafter's plain sliding-window layers, and nothing else."""
+    rings and a drafter's plain sliding-window layers, and nothing else.
+
+    The v0.34 check read the spec subclass (``SlidingWindowSpec``,
+    ``CircularBufferSpec``, ...); the v0.35 spec set is small and the cache
+    policy lives in the group's manager, so the whitelist is per group
+    (manager class and, where it distinguished before, exact spec type).
+    """
+    managers = _managers()
     has_mamba = has_mla = False
-    for spec in kv_cache_spec.values():
-        if isinstance(spec, MambaSpec):
+    for group in kv_cache_groups:
+        specs = list(group.kv_cache_specs.values())
+        manager_cls = group.manager_cls
+        if issubclass(manager_cls, managers.MambaManager):
+            if not all(isinstance(spec, MambaSpec) for spec in specs):
+                return False
             has_mamba = True
-        elif type(spec) is MLAAttentionSpec:
-            has_mla = has_mla or spec.tokens_per_state == 1
-        elif not (
-            isinstance(spec, CircularBufferSpec) or type(spec) is SlidingWindowSpec
+        elif issubclass(manager_cls, managers.CircularBufferManager):
+            pass  # circular-buffer tail (was CircularBufferSpec, any subclass)
+        elif manager_cls in (
+            managers.SlidingWindowManager,
+            managers.DFlashSlidingWindowManager,
         ):
+            # Plain sliding window (was `type(spec) is SlidingWindowSpec`);
+            # v0.35's DFlash drafter layers get the DFlash subclass where
+            # v0.34 gave them the plain spec. MLA layers under the
+            # sliding-window manager (was SlidingWindowMLASpec, a
+            # SlidingWindowSpec subclass) were not on the v0.34 whitelist.
+            if not all(type(spec) is AttentionSpec for spec in specs):
+                return False
+        elif issubclass(manager_cls, managers.FullAttentionManager):
+            # The MLA target layers (was `type(spec) is MLAAttentionSpec`
+            # with one state per token); plain full attention was not on the
+            # v0.34 whitelist either.
+            for spec in specs:
+                if not (
+                    isinstance(spec, MLAAttentionSpec) and spec.tokens_per_state == 1
+                ):
+                    return False
+                if type(spec) is MLAAttentionSpec:
+                    has_mla = True
+        else:
             return False
     return has_mamba and has_mla
 
 
-def _layer_spec(group: KVCacheGroupSpec, layer_name: str) -> KVCacheSpec:
-    spec = group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return spec.kv_cache_specs[layer_name]
-    return spec
+def _layer_spec(group: KVCacheGroup, layer_name: str) -> KVCacheSpec:
+    return group.kv_cache_specs[layer_name]
 
 
-def _group_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
-    return {name: _layer_spec(group, name) for name in group.layer_names}
+def _group_specs(group: KVCacheGroup) -> dict[str, KVCacheSpec]:
+    return dict(group.kv_cache_specs)
 
 
-def _is_state_group(group: KVCacheGroupSpec) -> bool:
-    spec = group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = spec.first_spec
-    return isinstance(spec, (MambaSpec, CircularBufferSpec))
+def _is_state_group(group: KVCacheGroup) -> bool:
+    """State (not attention-KV) groups: Mamba states or circular rings."""
+    managers = _managers()
+    return issubclass(
+        group.manager_cls, (managers.MambaManager, managers.CircularBufferManager)
+    )
 
 
-def _is_drafter_group(group: KVCacheGroupSpec) -> bool:
+def _is_drafter_group(group: KVCacheGroup) -> bool:
     """Plain sliding-window layers: the drafter's, in an MLA + Mamba hybrid
-    (CircularBufferSpec and SlidingWindowMLASpec are not exact matches)."""
-    return bool(group.layer_names) and all(
-        type(_layer_spec(group, name)) is SlidingWindowSpec
-        for name in group.layer_names
+    (circular rings and MLA-under-sliding-window are not exact matches)."""
+    managers = _managers()
+    # v0.34's exact SlidingWindowSpec maps to the sliding-window managers;
+    # the DFlash subclass is the v0.35 form of the same drafter layers.
+    return (
+        group.manager_cls
+        in (managers.SlidingWindowManager, managers.DFlashSlidingWindowManager)
+        and bool(group.layer_names)
+        and all(type(spec) is AttentionSpec for spec in group.kv_cache_specs.values())
     )
 
 
 def _layer_stages(
-    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec], pp_size: int
+    vllm_config: "VllmConfig", kv_cache_spec: dict[str, KVCacheSpec], pp_size: int
 ) -> dict[str, int] | None:
     """The pipeline stage of every layer; a layer past the target's layers
     (a drafter's) runs on the last stage. None if a name has no layer index."""
@@ -171,7 +233,7 @@ def _layer_stages(
 
 
 def _anchor_bytes(
-    kv_cache_groups: list[KVCacheGroupSpec], stage_of: dict[str, int]
+    kv_cache_groups: list[KVCacheGroup], stage_of: dict[str, int]
 ) -> int:
     """Bytes per block the target's attention groups already need: the widest
     attention group's pages on any one stage."""
@@ -179,35 +241,41 @@ def _anchor_bytes(
     for index, group in enumerate(kv_cache_groups):
         if _is_state_group(group) or _is_drafter_group(group):
             continue
-        for name in group.layer_names:
-            widths[index, stage_of[name]] += _layer_spec(group, name).page_size_bytes
+        for name, spec in group.kv_cache_specs.items():
+            widths[index, stage_of[name]] += spec.page_size_bytes
     return max(widths.values(), default=0)
 
 
-def _drafter_group(
-    layer_names: list[str], specs: dict[str, KVCacheSpec], is_eagle: bool
-) -> KVCacheGroupSpec:
-    """A drafter group with one spec when its layers share it.
+def _new_group(
+    layer_names: list[str],
+    specs: dict[str, KVCacheSpec],
+    manager_config,
+    template: KVCacheGroup,
+) -> KVCacheGroup:
+    """A group of `layer_names` with per-layer specs from `specs`, sharing
+    `template`'s policy, DCP sharding and host residency.
 
-    The drafter runs on the last pipeline stage only. The per-worker
-    projection of the groups keeps a UniformTypeKVCacheSpecs that has none of
-    the worker's layers whole, so the other stages would get cache tensors
-    for the drafter's layers that no group of theirs owns. A plain spec
-    projects to an empty group with no tensors.
+    The v0.34 model wrapped equal layers in a `UniformTypeKVCacheSpecs`; the
+    group now keeps one spec per layer, so no wrapper is built. Layers with
+    differing specs coexist in the dict (they share the block table).
     """
-    spec = specs[layer_names[0]]
-    if any(specs[name] != spec for name in layer_names):
-        spec = UniformTypeKVCacheSpecs.from_specs({n: specs[n] for n in layer_names})
-        assert spec is not None
-    return KVCacheGroupSpec(layer_names, spec, is_eagle_group=is_eagle)
+    block_size = specs[layer_names[0]].block_size
+    dcp_sharded = specs[layer_names[0]].dcp_sharded
+    return KVCacheGroup(
+        {name: specs[name] for name in layer_names},
+        manager_config,
+        block_size,
+        dcp_sharded,
+        host_resident=template.host_resident,
+    )
 
 
 def _fit_drafter_groups(
-    vllm_config: VllmConfig,
+    vllm_config: "VllmConfig",
     kv_cache_spec: dict[str, KVCacheSpec],
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
     anchor_bytes: int,
-) -> list[KVCacheGroupSpec]:
+) -> list[KVCacheGroup]:
     """Exact-fit groups for a DFlash-style drafter's sliding-window layers.
 
     The drafter's block size is chosen so its page is byte-for-byte the MLA
@@ -215,11 +283,13 @@ def _fit_drafter_groups(
     at most ``anchor_bytes // mla_page`` layers, so a drafter group is never
     wider than the block the target already needs and drafting costs no
     bytes per block; each extra group costs its sliding window's worth of
-    block ids per request. The drafter groups are flagged as eagle groups
-    when the speculative config drops volatile trailing blocks.
+    block ids per request.
 
     An unsupported geometry keeps the packed groups (correct, but the block
-    may widen several-fold) and is logged.
+    may widen several-fold) and is logged. The v0.34 fallback rebuilt the
+    groups to collapse their `UniformTypeKVCacheSpecs` for pipeline-stage
+    projection; v0.35 groups hold per-layer specs and the planner projects
+    them itself, so the unsupported path keeps the packed groups as they are.
     """
     draft_indices = [
         index
@@ -227,9 +297,12 @@ def _fit_drafter_groups(
         if _is_drafter_group(group)
     ]
     spec_config = vllm_config.speculative_config
-    if not draft_indices or spec_config is None or not spec_config.use_eagle():
+    if (
+        not draft_indices
+        or spec_config is None
+        or spec_config.method not in _EAGLE_FAMILY_METHODS
+    ):
         return kv_cache_groups
-    is_eagle = spec_config.use_eagle_block_drop()
     draft_layer_set = {
         name for index in draft_indices for name in kv_cache_groups[index].layer_names
     }
@@ -243,13 +316,6 @@ def _fit_drafter_groups(
     ]
     fitted = _exact_fit_drafter_specs(draft_specs, mla_specs)
     if fitted is None:
-        for index in draft_indices:
-            group = kv_cache_groups[index]
-            kv_cache_groups[index] = _drafter_group(
-                group.layer_names,
-                {name: _layer_spec(group, name) for name in group.layer_names},
-                is_eagle,
-            )
         return kv_cache_groups
 
     mla_page = mla_specs[0].page_size_bytes
@@ -258,7 +324,11 @@ def _fit_drafter_groups(
     num_groups = cdiv(len(names), max_per_group)
     per_group = cdiv(len(names), num_groups)
     chunks = [names[i : i + per_group] for i in range(0, len(names), per_group)]
-    draft_groups = [_drafter_group(chunk, fitted, is_eagle) for chunk in chunks]
+    manager_config = kv_cache_groups[draft_indices[0]].manager_config
+    draft_groups = [
+        _new_group(chunk, fitted, manager_config, kv_cache_groups[draft_indices[0]])
+        for chunk in chunks
+    ]
     any_draft = next(iter(draft_specs.values()))
     logger.info(
         "DFlash drafter KV: %d sliding-window layers in %d group(s) of %s "
@@ -304,7 +374,7 @@ def _exact_fit_drafter_specs(
             "drafter keeps its own block size (KV capacity may drop)"
         )
         return None
-    if getattr(any_draft, "page_size_padded", None) is not None:
+    if any_draft.page_size_padded is not None:
         logger.warning(
             "DFlash drafter KV: the drafter page is padded; the drafter keeps "
             "its own block size (KV capacity may drop)"
@@ -347,10 +417,10 @@ def _exact_fit_drafter_specs(
 
 def _fit_state_groups(
     kv_cache_spec: dict[str, KVCacheSpec],
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
     stage_of: dict[str, int],
     anchor_bytes: int,
-) -> list[KVCacheGroupSpec]:
+) -> list[KVCacheGroup]:
     """Split each state group family until no stage's share widens the block.
 
     The packed grouping caps a state group at the states one block holds,
@@ -361,21 +431,25 @@ def _fit_state_groups(
     whose groups overflow on some stage is re-split round-robin in layer
     order (as the packed grouping splits it) into the fewest groups that fit
     on every stage.
+
+    A family is the state groups that share one manager policy, block size
+    and DCP sharding (the v0.35 group invariant, checked by
+    ``KVCacheGroup.from_layers``) -- what the v0.34 check that a merged
+    ``UniformTypeKVCacheSpecs`` was still uniform expressed.
     """
     families: list[list[int]] = []
+    family_key: list[tuple] = []
     for index, group in enumerate(kv_cache_groups):
         if not _is_state_group(group):
             continue
-        for family in families:
-            merged: dict[str, KVCacheSpec] = {}
-            for member in family:
-                merged.update(_group_specs(kv_cache_groups[member]))
-            merged.update(_group_specs(group))
-            if UniformTypeKVCacheSpecs.is_uniform_type(merged):
+        key = (group.manager_config, group.block_size, group.dcp_sharded)
+        for family, family_keys in zip(families, family_key):
+            if key == family_keys:
                 family.append(index)
                 break
         else:
             families.append([index])
+            family_key.append(key)
 
     def fits(chunks: list[list[str]], per_block: int) -> bool:
         for chunk in chunks:
@@ -386,7 +460,7 @@ def _fit_state_groups(
                 return False
         return True
 
-    replacements: dict[int, list[KVCacheGroupSpec]] = {}
+    replacements: dict[int, list[KVCacheGroup]] = {}
     for family in families:
         members = [kv_cache_groups[index] for index in family]
         specs: dict[str, KVCacheSpec] = {}
@@ -401,17 +475,10 @@ def _fit_state_groups(
             chunks = [names[i::num_groups] for i in range(num_groups)]
             if fits(chunks, per_block):
                 break
-        new_groups: list[KVCacheGroupSpec] = []
-        for chunk in chunks:
-            uniform = UniformTypeKVCacheSpecs.from_specs({n: specs[n] for n in chunk})
-            assert uniform is not None
-            new_groups.append(
-                KVCacheGroupSpec(
-                    chunk,
-                    uniform,
-                    is_eagle_group=any(group.is_eagle_group for group in members),
-                )
-            )
+        new_groups: list[KVCacheGroup] = [
+            _new_group(chunk, specs, members[0].manager_config, members[0])
+            for chunk in chunks
+        ]
         logger.info(
             "Pipeline-parallel KV: %d %s layers split into %d groups (was %d) "
             "so that no stage holds more than %d of a group's states per block",
@@ -427,7 +494,7 @@ def _fit_state_groups(
 
     if not replacements:
         return kv_cache_groups
-    result: list[KVCacheGroupSpec] = []
+    result: list[KVCacheGroup] = []
     for index, group in enumerate(kv_cache_groups):
         result.extend(replacements.get(index, [group]))
     return result
@@ -438,7 +505,26 @@ def _fit_state_groups(
 # --------------------------------------------------------------------------
 
 
-def inflight_state_blocks(spec: MambaSpec, vllm_config: VllmConfig) -> int:
+def _inflight_state_blocks(
+    spec: MambaSpec, vllm_config: "VllmConfig", align: bool
+) -> int:
+    """See :func:`inflight_state_blocks`; `align` is this spec's group's
+    align mode (v0.35: ``MambaManager.Params.enable_prefix_caching``)."""
+    if (
+        not envs.VLLM_KV_MAMBA_INFLIGHT_STATES
+        or not align
+        or mamba_cache_mode_of(vllm_config) != "align"
+        or spec.block_size <= 0
+    ):
+        return 0
+    in_flight_ends = min(
+        vllm_config.max_concurrent_batches,
+        cdiv(vllm_config.max_in_flight_tokens, spec.block_size),
+    )
+    return max(0, in_flight_ends - 1)
+
+
+def inflight_state_blocks(spec: MambaSpec, vllm_config: "VllmConfig") -> int:
     """Align-mode state blocks a Mamba spec holds only while prefill chunks
     are in flight.
 
@@ -452,64 +538,83 @@ def inflight_state_blocks(spec: MambaSpec, vllm_config: VllmConfig) -> int:
     1 + min(max_concurrent_batches, cdiv(max_in_flight_tokens, block))
     states. This returns the part beyond the two already reserved, when
     VLLM_KV_MAMBA_INFLIGHT_STATES is set (0 otherwise).
+
+    v0.35 has no per-spec ``mamba_cache_mode``: the align mode belongs to the
+    group's ``MambaManager.Params.enable_prefix_caching``. This spec-level
+    entry point charges on the config-level mode (see
+    :func:`vllm.v1.core.ampere_compat.mamba_cache_mode_of`); planning over
+    groups uses the params-level mode in
+    :func:`max_concurrency_for_kv_cache_config`.
     """
-    if (
-        not envs.VLLM_KV_MAMBA_INFLIGHT_STATES
-        or spec.mamba_cache_mode != "align"
-        or vllm_config.cache_config.mamba_cache_mode != "align"
-        or spec.block_size <= 0
-    ):
-        return 0
-    in_flight_ends = min(
-        vllm_config.max_concurrent_batches,
-        cdiv(vllm_config.max_in_flight_tokens, spec.block_size),
-    )
-    return max(0, in_flight_ends - 1)
+    return _inflight_state_blocks(spec, vllm_config, True)
 
 
-def speculative_scratch_bytes(spec: KVCacheSpec, vllm_config: VllmConfig) -> int:
-    """The part of `spec.max_memory_usage_bytes` that is scratch space only a
-    *running* (i.e. currently speculating) request holds, rather than a
+def speculative_scratch_bytes(spec: KVCacheSpec, vllm_config: "VllmConfig") -> int:
+    """The part of a spec's per-request footprint that is scratch space only
+    a *running* (i.e. currently speculating) request holds, rather than a
     per-request working set that every resident request keeps (0 for specs
-    without such scratch).
+    without such scratch), in bytes.
 
     Such scratch is bounded by `max_num_seqs`, not by the number of requests
     the KV cache pool could hold, so capacity planning reserves it once for
     the whole engine instead of once per concurrency slot.
+
+    For a `MambaSpec` the draft-position state pages are the group's
+    ``MambaManager.Params.num_speculative_blocks`` in v0.35; this spec-level
+    view charges the spec's own value when it carries one (0 when the spec
+    was built without), so callers that have the group should use
+    :func:`max_concurrency_for_kv_cache_config`, which reads the params.
+    The in-flight states (:func:`inflight_state_blocks`) are likewise held
+    only by a running request with chunks in flight; waiting and preempted
+    requests hold no blocks. With a KV connector (async loads, delayed
+    frees) they stay charged per concurrency slot.
     """
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        max_scratch_pages = max(
-            cdiv(speculative_scratch_bytes(s, vllm_config), s.page_size_bytes)
-            for s in spec.kv_cache_specs.values()
-        )
-        return max_scratch_pages * spec.page_size_bytes
     if not isinstance(spec, MambaSpec):
         return 0
     # `num_speculative_blocks` extra state pages are allocated by
     # `MambaManager` when a request first gets blocks and are then relocated
     # in place for the rest of its life (never re-allocated), so at most
-    # `max_num_seqs` requests hold them at the same time. The in-flight states
-    # (`inflight_state_blocks`) are likewise held only by a running request
-    # with chunks in flight; waiting and preempted requests hold no blocks.
-    # With a KV connector (async loads, delayed frees) they stay charged per
-    # concurrency slot.
-    scratch = spec.num_speculative_blocks
+    # `max_num_seqs` requests hold them at the same time.
+    scratch = getattr(spec, "num_speculative_blocks", 0)
     if vllm_config.kv_transfer_config is None:
         scratch += inflight_state_blocks(spec, vllm_config)
     return spec.page_size_bytes * scratch
 
 
+def _group_scratch_blocks(group: KVCacheGroup, vllm_config: "VllmConfig") -> int:
+    """The per-request scratch *blocks* of one group (see
+    :func:`speculative_scratch_bytes`): the draft-position state pages and,
+    without a KV connector, the align-mode in-flight states of a
+    prefix-caching (align-mode) Mamba group."""
+    managers = _managers()
+    if not issubclass(group.manager_cls, managers.MambaManager):
+        return 0
+    params = group.manager_config.params
+    assert isinstance(params, managers.MambaManager.Params)
+    mamba_specs = [
+        spec for spec in group.kv_cache_specs.values() if isinstance(spec, MambaSpec)
+    ]
+    if not mamba_specs:
+        return 0
+    scratch = params.num_speculative_blocks
+    if vllm_config.kv_transfer_config is None:
+        scratch += _inflight_state_blocks(
+            mamba_specs[0], vllm_config, params.enable_prefix_caching
+        )
+    return scratch
+
 
 def max_concurrency_for_kv_cache_config(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    vllm_config: "VllmConfig", kv_cache_config: KVCacheConfig
 ) -> float:
     """How many max_model_len requests the KV cache pools hold.
 
-    Each group charges cdiv(per-request bytes, page bytes) blocks per request
-    out of its pool (device groups share one pool, host groups another); the
-    smaller pool limit applies.
+    Each group charges its manager's per-request block count
+    (`group.max_allocated_blocks_per_request`) out of its pool (device
+    groups share one pool, host groups another); the smaller pool limit
+    applies.
 
-    Speculative scratch (`speculative_scratch_bytes`: the extra
+    Speculative scratch (`_group_scratch_blocks`: the extra
     Mamba state pages a linear-attention model needs while drafting, and Mamba
     in-flight states) is part of that per-request footprint, but only a
     *running* request holds it, so the engine never needs more than
@@ -522,24 +627,18 @@ def max_concurrency_for_kv_cache_config(
     host_scratch_blocks_per_request = 0
     plan: list[str] = []
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        required = cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes)
-        scratch = cdiv(
-            speculative_scratch_bytes(spec, vllm_config), spec.page_size_bytes
-        )
+        required = group.max_allocated_blocks_per_request(vllm_config)
+        scratch = min(_group_scratch_blocks(group, vllm_config), required)
         # The scratch is a subset of the per-request footprint; never let a
-        # spec claim more scratch than it claims memory.
-        scratch = min(scratch, required)
+        # group claim more scratch than it claims blocks.
         if envs.VLLM_KV_PLAN_LOG:
-            layer_spec = (
-                _layer_spec(group, group.layer_names[0]) if group.layer_names else spec
-            )
+            first_spec = next(iter(group.kv_cache_specs.values()), None)
             plan.append(
-                f"[{len(plan)}] {type(layer_spec).__name__} "
+                f"[{len(plan)}] {type(first_spec).__name__} "
+                f"{group.manager_cls.__name__} "
                 f"layers={len(group.layer_names)} "
-                f"block={spec.block_size} page={spec.page_size_bytes} "
+                f"block={group.block_size} page={group.page_size_bytes} "
                 f"charged={required} scratch={scratch}"
-                + (" eagle" if group.is_eagle_group else "")
                 + (" host" if group.host_resident else "")
             )
         if group.host_resident:
@@ -588,23 +687,26 @@ def max_concurrency_for_kv_cache_config(
 
 
 def _log_mamba_inflight_states(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    vllm_config: "VllmConfig", kv_cache_config: KVCacheConfig
 ) -> None:
     """One line saying whether VLLM_KV_MAMBA_INFLIGHT_STATES is live."""
+    managers = _managers()
     per_group: list[int] = []
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = spec.first_spec
-        if isinstance(spec, MambaSpec):
-            per_group.append(inflight_state_blocks(spec, vllm_config))
+        if not issubclass(group.manager_cls, managers.MambaManager):
+            continue
+        align = group.manager_config.params.enable_prefix_caching
+        for spec in group.kv_cache_specs.values():
+            if isinstance(spec, MambaSpec):
+                per_group.append(_inflight_state_blocks(spec, vllm_config, align))
+                break
     if not any(per_group):
         logger.info_once(
             "VLLM_KV_MAMBA_INFLIGHT_STATES is set but no align-mode Mamba "
             "group holds in-flight states (max_concurrent_batches=%d, "
             "mamba_cache_mode=%s); the KV reservation is unchanged.",
             vllm_config.max_concurrent_batches,
-            vllm_config.cache_config.mamba_cache_mode,
+            mamba_cache_mode_of(vllm_config),
         )
         return
     logger.info_once(

@@ -879,7 +879,11 @@ def _get_packed_kv_cache_groups(
                 )
             )
 
-    groups = fit_packed_kv_cache_groups(vllm_config, kv_cache_spec, groups)
+    groups = fit_packed_kv_cache_groups(
+        vllm_config,
+        {name: lc.spec for name, lc in layer_configs.items()},
+        groups,
+    )
     return groups
 
 

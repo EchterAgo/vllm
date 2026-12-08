@@ -1938,6 +1938,10 @@ class MambaManager(SingleTypeKVCacheManager):
             "Mamba prefix caching requires a group built with prefix caching"
         )
         self.prefix_caching = params.enable_prefix_caching
+        # Upstream removed `MambaSpec`/`CacheConfig.mamba_cache_mode`
+        # (#63830): align mode is a prefix-caching Mamba group. The
+        # fork's align-mode lifetime code below reads this view.
+        self.mamba_cache_mode = "align" if params.enable_prefix_caching else "none"
         self.num_speculative_blocks: int = params.num_speculative_blocks
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
