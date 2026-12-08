@@ -119,7 +119,6 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
             # token_id_terminals below reuses it; add the variants only here.
             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
         },
-        terminals={**config.terminals, **terminal_overrides},
         # Token-id matching has no variant form: a special token is either in
         # the vocab or it is not, so keep the canonical spelling here.
         token_id_terminals={
