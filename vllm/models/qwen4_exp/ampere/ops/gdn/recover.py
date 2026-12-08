@@ -64,6 +64,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
     RecoverSSMPostprocessMetadata,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.ampere_compat import mamba_cache_mode_of
 
 logger = init_logger(__name__)
 
@@ -96,8 +97,9 @@ def _closed_reason(vllm_config) -> str | None:
     hv = int(getattr(text, "linear_num_value_heads", 0) or 0)
     if tp <= 0 or hk % tp or hv % tp or hv % hk or hv // hk not in (1, 2, 3, 4, 8):
         return f"needs HV/H in (1, 2, 3, 4, 8) per card (have {hv}/{hk} over {tp})"
-    if vllm_config.cache_config.mamba_cache_mode not in ("align", "none"):
-        return f"mamba cache mode {vllm_config.cache_config.mamba_cache_mode!r}"
+    mode = mamba_cache_mode_of(vllm_config)
+    if mode not in ("align", "none"):
+        return f"mamba cache mode {mode!r}"
     if getattr(vllm_config.cache_config, "use_replayssm", False):
         return "--use-replayssm is set"
     if envs.VLLM_GDN_DECODE_KERNEL.strip().lower() != "cuda":
