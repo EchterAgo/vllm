@@ -778,6 +778,68 @@ __device__ __noinline__ void histogram_4096_topk_predicated(
       scores, output, length, _smem);
 }
 
+// Deterministic index-ordered scatter (see #50576).
+//
+// Given the exact ordered-FP32 `pivot` (the k-th largest key) and
+// `tie_slots` (how many keys == pivot belong in the top-k), write the
+// selected indices to `output` in a scheduling-independent order: the
+// selected set (keys > pivot, plus the first `tie_slots` keys == pivot)
+// emitted in ascending index order. Positions come from per-iteration
+// block prefix scans, so the result is bit-identical across runs
+// regardless of warp scheduling. `scratch` needs BlockSize/32 + 2 uint32.
+template <uint32_t BlockSize>
+__device__ __forceinline__ void index_order_scatter(
+    const float* __restrict__ scores, uint32_t length,
+    int32_t* __restrict__ output, uint32_t tie_slots, uint32_t pivot,
+    uint32_t* scratch) {
+  static_assert(BlockSize % kWarpSize == 0, "whole warps");
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane = tx & (kWarpSize - 1);
+  const uint32_t warp = tx / kWarpSize;
+  uint32_t* warp_sums = scratch;
+  uint32_t* running = scratch + (BlockSize / kWarpSize);
+  if (tx == 0) {
+    running[0] = 0;  // running definite count
+    running[1] = 0;  // running tie count
+  }
+  __syncthreads();
+  for (uint32_t chunk = 0; chunk < length; chunk += BlockSize) {
+    const uint32_t i = chunk + tx;
+    bool is_def = false, is_tie = false;
+    if (i < length) {
+      const uint32_t key = convert_to_uint32_v2(scores[i]);
+      is_def = (key > pivot);
+      is_tie = (key == pivot);
+    }
+    const uint32_t packed = (is_def ? 0x10000u : 0u) | (is_tie ? 1u : 0u);
+    const uint32_t winc = warp_inclusive_sum(lane, packed);
+    if (lane == kWarpSize - 1) warp_sums[warp] = winc;
+    __syncthreads();
+    uint32_t inter = 0, total = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < BlockSize / kWarpSize; ++w) {
+      const uint32_t ws = warp_sums[w];
+      if (w < warp) inter += ws;
+      total += ws;
+    }
+    const uint32_t excl = inter + (winc - packed);
+    const uint32_t def_prefix = running[0] + (excl >> 16);
+    const uint32_t tie_prefix = running[1] + (excl & 0xFFFF);
+    if (is_def) {
+      const uint32_t tie_used = tie_prefix < tie_slots ? tie_prefix : tie_slots;
+      output[def_prefix + tie_used] = static_cast<int32_t>(i);
+    } else if (is_tie && tie_prefix < tie_slots) {
+      output[def_prefix + tie_prefix] = static_cast<int32_t>(i);
+    }
+    __syncthreads();
+    if (tx == 0) {
+      running[0] += total >> 16;
+      running[1] += total & 0xFFFF;
+    }
+    __syncthreads();
+  }
+}
+
 }  // namespace topk_histogram_4096
 }  // namespace vllm
 
