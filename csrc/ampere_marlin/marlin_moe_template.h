@@ -35,6 +35,31 @@
 #include "quantization/marlin/marlin_mma.h"
 #include "core/scalar_type.hpp"
 
+// matmul_a8 below calls mma<a_type_id, false, 32>() (k_width form). No
+// 3-arg mma exists in quantization/marlin/marlin_mma.h (upstream moe uses
+// the 2-arg form); every instantiation in this fork has bf16/fp16 A, so the
+// a8 lambda is discarded — but CUDA 13's frontend still overload-resolves
+// the dependent call. Provide the int8 m16n8k32 shape so the call binds;
+// anything but k_width=32 is rejected loudly rather than miscomputed.
+namespace MARLIN_NAMESPACE_NAME {
+template <vllm::ScalarTypeId type_id, bool use_fp16_accum, int k_width>
+__device__ inline void mma(
+    const typename MarlinScalarType<type_id>::FragA& a_frag,
+    const typename MarlinScalarType<type_id>::FragB& frag_b,
+    typename MarlinScalarType<type_id>::FragC& frag_c) {
+  static_assert(k_width == 32, "only the k_width=32 form is provided");
+  static_assert(!use_fp16_accum, "int8 mma accumulates in s32");
+  const uint32_t* a = reinterpret_cast<const uint32_t*>(&a_frag);
+  const uint32_t* b = reinterpret_cast<const uint32_t*>(&frag_b);
+  int32_t* c = reinterpret_cast<int32_t*>(&frag_c);
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+}  // namespace MARLIN_NAMESPACE_NAME
+
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)               \
   static_assert(std::is_same<scalar_t, half>::value ||          \
                     std::is_same<scalar_t, nv_bfloat16>::value, \
