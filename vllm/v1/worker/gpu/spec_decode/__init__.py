@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
-from vllm.v1.spec_decode.ampere.speculators import create_speculator as sm80_speculator
 
 # Keep this light: vllm.config imports the speculator configs in this package.
 if TYPE_CHECKING:
@@ -28,6 +27,13 @@ def init_speculator(
     `req_states` if its constructor accepts it.
     """
     from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+    # Lazy: ``vllm.config`` imports ``speculator_config`` from this package, so
+    # eagerly importing the ampere speculator factory (which imports
+    # ``vllm.config``) here would close the cycle on a partially initialized
+    # ``vllm.config``.
+    from vllm.v1.spec_decode.ampere.speculators import (
+        create_speculator as sm80_speculator,
+    )
 
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
