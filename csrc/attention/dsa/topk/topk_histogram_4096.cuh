@@ -787,9 +787,9 @@ __device__ __noinline__ void histogram_4096_topk_predicated(
 // emitted in ascending index order. Positions come from per-iteration
 // block prefix scans, so the result is bit-identical across runs
 // regardless of warp scheduling. `scratch` needs BlockSize/32 + 2 uint32.
-template <uint32_t BlockSize>
+template <uint32_t BlockSize, typename InT>
 __device__ __forceinline__ void index_order_scatter(
-    const float* __restrict__ scores, uint32_t length,
+    const InT* __restrict__ scores, uint32_t length,
     int32_t* __restrict__ output, uint32_t tie_slots, uint32_t pivot,
     uint32_t* scratch) {
   static_assert(BlockSize % kWarpSize == 0, "whole warps");
@@ -807,7 +807,7 @@ __device__ __forceinline__ void index_order_scatter(
     const uint32_t i = chunk + tx;
     bool is_def = false, is_tie = false;
     if (i < length) {
-      const uint32_t key = convert_to_uint32_v2(scores[i]);
+      const uint32_t key = convert_to_uint32_v2(to_float(scores[i]));
       is_def = (key > pivot);
       is_tie = (key == pivot);
     }
