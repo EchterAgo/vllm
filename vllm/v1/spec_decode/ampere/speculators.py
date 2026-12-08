@@ -17,7 +17,10 @@ Everything else is vLLM's own speculator.
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.speculative import XPRESS_ARCHITECTURES
+
+# Upstream removed the XPress drafter architectures (#63205); no XPress
+# draft runs on this fork, so the gate below stays an empty set.
+XPRESS_ARCHITECTURES: frozenset[str] = frozenset()
 
 _DFLASH2_ARCHITECTURES = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel"})
 
