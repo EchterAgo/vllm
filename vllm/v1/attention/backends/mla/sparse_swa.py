@@ -178,7 +178,6 @@ class DeepseekSparseSWABackend(AttentionBackend):
             )
 
             return DeepseekV4XPUSparseSWAMetadataBuilder
-        if current_platform.is_rocm():
         # ROCm and CUDA SM8x share the ragged Triton decode kernels, which
         # consume the ragged SWA metadata this builder adds.
         if current_platform.is_rocm() or (
