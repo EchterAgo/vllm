@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.ampere_compat import mamba_cache_mode_of
 
 
 class ShortConvAttentionBackend(AttentionBackend):
@@ -279,7 +280,7 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         computed token. ``pad_*`` copies the decode/spec rows into the
         persistent buffers (padded with NULL_BLOCK_ID) for CUDA graph replay.
         """
-        if self.vllm_config.cache_config.mamba_cache_mode != "align":
+        if mamba_cache_mode_of(self.vllm_config) != "align":
             return {}
         bs = self.kv_cache_spec.block_size
         out: dict[str, Any] = {

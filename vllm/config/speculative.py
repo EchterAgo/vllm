@@ -530,6 +530,11 @@ class SpeculativeConfig:
 
     # Advanced control
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
+    # Draft token-map selection (adopted PRs #59740/#60615): path to the
+    # draft vocabulary id list, dynamic-row count and optional quantization.
+    draft_token_map: str | None = None
+    draft_token_map_dynamic_rows: int = 0
+    draft_token_map_quantization: str | None = None
     """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
     and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
     drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight

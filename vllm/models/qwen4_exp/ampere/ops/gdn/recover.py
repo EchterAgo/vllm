@@ -795,7 +795,7 @@ class BuilderRecover:
             idx = spec_sequence_masks_cpu.nonzero().flatten().to(torch.int32)
             request_indices = idx.pin_memory().to(b.device, non_blocking=True) \
                 if torch.cuda.is_available() else idx.to(b.device)
-        align = b.kv_cache_spec.mamba_cache_mode == "align"
+        align = mamba_cache_mode_of(b.vllm_config) == "align"
         commit = GDNRecoverCommitInputs(
             state_indices=meta.spec_state_indices_tensor[:n, 0],
             query_start_loc=meta.spec_query_start_loc[: n + 1],

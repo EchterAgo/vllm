@@ -30,6 +30,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 
 from ..common.ops.ple import ple_conv, ple_gate
 from .ngram_embedding import Qwen4ExpNGramEmbedding
+from vllm.v1.core.ampere_compat import mamba_cache_mode_of
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -108,7 +109,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
 
         self._gdn_recover = gdn_recover_enabled(vllm_config)
         self._ple_recover = (
-            self._gdn_recover and cache_config.mamba_cache_mode == "align"
+            self._gdn_recover and mamba_cache_mode_of(vllm_config) == "align"
         )
         self.activation = "silu"
         self.ple_embedding = Qwen4ExpNGramEmbedding(
