@@ -161,16 +161,17 @@ def _is_mla_mamba_hybrid(kv_cache_groups: list[KVCacheGroup]) -> bool:
             if not all(type(spec) is AttentionSpec for spec in specs):
                 return False
         elif issubclass(manager_cls, managers.FullAttentionManager):
-            # The MLA target layers (was `type(spec) is MLAAttentionSpec`
-            # with one state per token); plain full attention was not on the
-            # v0.34 whitelist either.
+            # The MLA target layers (was `type(spec) is MLAAttentionSpec`);
+            # plain full attention was not on the v0.34 whitelist either.
+            # v0.34 accepted an exact `MLAAttentionSpec` of any
+            # `tokens_per_state` (a kpool indexer's compressed rows ride the
+            # co-located MLA block table) and only counted one-state-per-
+            # token layers toward `has_mla`; the same tolerance keeps GLM-5
+            # hybrids (indexer layers present) detected.
             for spec in specs:
-                if not (
-                    isinstance(spec, MLAAttentionSpec) and spec.tokens_per_state == 1
-                ):
+                if type(spec) is not MLAAttentionSpec:
                     return False
-                if type(spec) is MLAAttentionSpec:
-                    has_mla = True
+                has_mla = has_mla or spec.tokens_per_state == 1
         else:
             return False
     return has_mamba and has_mla
