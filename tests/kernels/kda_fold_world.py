@@ -75,7 +75,9 @@ def config(mode="align", block_size=16, tp=4, pp=1, dp=1):
         scheduler_config=types.SimpleNamespace(max_num_seqs=MAX_SEQS),
         cache_config=types.SimpleNamespace(
             mamba_cache_mode=mode, use_replayssm=False, mamba_block_size=block_size,
-            use_kda_recoverssm=False),
+            use_kda_recoverssm=False,
+            # v0.35: align mode is prefix caching (mamba_cache_mode removed).
+            enable_prefix_caching=mode == "align"),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
         num_speculative_tokens=NUM_SPEC)
 
@@ -391,7 +393,9 @@ class World:
             names = [f"g{g}.l{i}" for i in range(self.LPG)]
             for name in names:
                 attn[name] = meta
-            groups.append([types.SimpleNamespace(layer_names=names)])
+            # v0.35 `record_step` keeps only groups with metadata builders.
+            groups.append([types.SimpleNamespace(
+                layer_names=names, metadata_builders=[self.builders[g]])])
         # MambaHybridModelState.prepare_attn, then Glm5NextModelState's hook
         self.state.record_step(attn, groups, for_capture=False)
         if self.hooks is not None:
@@ -442,8 +446,12 @@ class World:
         i32 = dict(dtype=torch.int32, device=dev)
         src_col = torch.full((MAX_SEQS,), -9, **i32)
         src_off = torch.full((MAX_SEQS,), -9, **i32)
+        # v0.35 contract: the kernel reads the accepted bias from a snapshot
+        # and resets the live buffer (mirror of MambaHybridModelState).
+        accepted_snapshot = self.accepted.clone()
         preprocess_mamba_align_fused_kernel[(1,)](
-            idx_mapping, self.cols, self.nc_slot, qsl, self.accepted, src_col, src_off,
+            idx_mapping, self.cols, self.nc_slot, qsl,
+            accepted_snapshot, self.accepted, src_col, src_off,
             nb, BLOCK_SIZE=32, MAMBA_BLOCK_SIZE=self.B)
         states, groups = [], []
         for l in range(self.L):

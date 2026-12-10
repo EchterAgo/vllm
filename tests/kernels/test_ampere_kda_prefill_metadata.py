@@ -67,31 +67,41 @@ def brute_chunk_indices(seqlens, bt):
 def test_cache_spec_preserves_prefill_checkpoints_with_recover(
     monkeypatch, backend, alignment, recover
 ):
-    """Draft scratch removal must not hide upstream prefill checkpoints."""
+    """Draft scratch removal must not hide upstream prefill checkpoints.
+
+    v0.35: the layout, the draft pages and the checkpoint reservation all
+    ride the layer config (``MambaSpec`` x ``MambaManager.Params``), where
+    v0.34 kept them on one spec."""
     from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
     from vllm.models.glm5next.ampere.sm80_kda import Glm5NextLinearAttention
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    base = MambaSpec(
+    base_spec = MambaSpec(
         block_size=1152,
         shapes=((8, 128),),
         dtypes=(torch.float32,),
-        mamba_cache_mode="align",
+    )
+    base = MambaManager.layer_config(
+        base_spec,
+        enable_prefix_caching=True,
         num_speculative_blocks=3,
+        num_prefill_checkpoint_blocks=int(alignment is not None),
+        prefill_checkpoint_alignment=alignment,
     )
     monkeypatch.setattr(
-        GatedDeltaNetAttention, "get_kv_cache_spec", lambda self, config: base
+        GatedDeltaNetAttention, "get_kv_cache_config", lambda self, config: base
     )
     layer = object.__new__(Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.kda_prefill_backend = backend
     layer._kda_recover = recover
 
-    spec = layer.get_kv_cache_spec(None)
-    assert spec.num_prefill_checkpoint_blocks == int(alignment is not None)
-    assert spec.prefill_checkpoint_alignment == alignment
-    assert spec.num_speculative_blocks == (0 if recover else 3)
-    assert base.num_speculative_blocks == 3
+    params = layer.get_kv_cache_config(None).manager_config.params
+    assert params.num_prefill_checkpoint_blocks == int(alignment is not None)
+    assert params.prefill_checkpoint_alignment == alignment
+    assert params.num_speculative_blocks == (0 if recover else 3)
+    assert base.manager_config.params.num_speculative_blocks == 3
 
 
 # ------------------------------------------------------------ CPU: chunk indices
