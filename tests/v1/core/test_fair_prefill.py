@@ -18,9 +18,11 @@ import torch
 
 from vllm.engine.arg_utils import EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.ampere import check_fair_prefill
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.core.sched.ampere import check_fair_prefill
 
 from .sm80_utils import create_requests, create_scheduler
 
@@ -59,7 +61,6 @@ def _step(scheduler, sampled=None):
         output,
         ModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
             sampled_token_ids=sampled,
             logprobs=None,
             prompt_logprobs_dict={},
@@ -496,16 +497,20 @@ def test_mamba_alignment_still_advances_under_a_sub_block_cap():
         max_model_len=MAX_LEN,
         block_size=block_size,
         prefill_chunk_with_decodes=cap,
-        kv_cache_spec=MambaSpec(
-            shapes=((1,),),
-            dtypes=(torch.float32,),
-            block_size=block_size,
-            page_size_padded=None,
-            mamba_type="mamba2",
-            num_speculative_blocks=0,
+        enable_prefix_caching=True,
+        # v0.35: the align-mode policy lives on the group's manager params.
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                block_size=block_size,
+                page_size_padded=None,
+                mamba_type=MambaAttentionBackendEnum.MAMBA2,
+            ),
+            enable_prefix_caching=True,
         ),
     )
-    scheduler.need_mamba_block_aligned_split = True
+    assert scheduler.need_mamba_block_aligned_split
     _start_decode_streams(scheduler, 1, prompt_len=4)
 
     (long_req,) = create_requests(
@@ -611,18 +616,21 @@ def _mamba_scheduler(block_size: int, **kwargs):
         max_model_len=MAX_LEN,
         block_size=block_size,
         enable_prefix_caching=True,
-        kv_cache_spec=MambaSpec(
-            shapes=((1,),),
-            dtypes=(torch.float32,),
-            block_size=block_size,
-            page_size_padded=None,
-            mamba_cache_mode="align",
-            mamba_type="mamba2",
-            num_speculative_blocks=0,
+        # v0.35: align mode is a prefix-caching Mamba group; the scheduler
+        # derives `need_mamba_block_aligned_split` from it.
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                block_size=block_size,
+                page_size_padded=None,
+                mamba_type=MambaAttentionBackendEnum.MAMBA2,
+            ),
+            enable_prefix_caching=True,
         ),
         **kwargs,
     )
-    scheduler.need_mamba_block_aligned_split = True
+    assert scheduler.need_mamba_block_aligned_split
     return scheduler
 
 
@@ -718,7 +726,8 @@ def test_every_prefill_step_carries_decodes_under_async_scheduling():
 
 
 def test_uncapped_prefill_is_block_aligned_not_batched_token_sized():
-    """Baseline the investigation turned up: with `mamba_cache_mode='align'`
+    """Baseline the investigation turned up: in align mode (v0.35: a
+    prefix-caching Mamba group)
     the *uncapped* chunk is floored to a whole number of KV blocks, so it is
     never `max_num_batched_tokens`. On the real model (budget 2048, block
     1152) that floors to one block, which is why the measured default ran a
