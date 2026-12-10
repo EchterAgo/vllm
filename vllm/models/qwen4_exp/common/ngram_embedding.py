@@ -910,7 +910,7 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         dst_rows = target.view(torch.uint8).view(overlap.row_count, -1)
         with open(self._shared_path + ".lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            empty = ~dst_rows.any(dim=1)
+            empty = torch.logical_not(dst_rows.any(dim=1))
             if bool(empty.all()):
                 dst_rows.copy_(src_rows)
             elif bool(empty.any()):
