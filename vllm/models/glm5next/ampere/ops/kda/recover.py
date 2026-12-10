@@ -120,8 +120,13 @@ def _closed_reason(vllm_config) -> str | None:
         return f"needs {HEADS} KDA heads of {HEAD_DIM} per card (have {heads}/{tp})"
     if vllm_config.scheduler_config.max_num_seqs > 8:
         return "needs max_num_seqs <= 8"
-    if vllm_config.cache_config.mamba_cache_mode not in ("align", "none"):
-        return f"mamba cache mode {vllm_config.cache_config.mamba_cache_mode!r}"
+    # v0.35: `CacheConfig.mamba_cache_mode` is gone; align mode is prefix
+    # caching (see vllm.v1.core.ampere_compat.mamba_cache_mode_of).
+    from vllm.v1.core.ampere_compat import mamba_cache_mode_of
+
+    cache_mode = mamba_cache_mode_of(vllm_config)
+    if cache_mode not in ("align", "none"):
+        return f"mamba cache mode {cache_mode!r}"
     if getattr(vllm_config.cache_config, "use_replayssm", False):
         return "--use-replayssm is set"
     if not _is_sm80():
@@ -1038,7 +1043,9 @@ class BuilderRecover:
             idx = spec_sequence_masks_cpu.nonzero().flatten().to(torch.int32)
             request_indices = idx.pin_memory().to(b.device, non_blocking=True) \
                 if torch.cuda.is_available() else idx.to(b.device)
-        align = b.kv_cache_spec.mamba_cache_mode == "align"
+        # v0.35: the group's align mode is its prefix-caching flag (the spec
+        # no longer carries it; `MambaSpec.mamba_cache_mode` was #63830).
+        align = b.vllm_config.cache_config.enable_prefix_caching
         commit = KDARecoverCommitMetadata(
             state_indices=meta.spec_state_indices_tensor[:n, 0],
             query_start_loc=meta.spec_query_start_loc[: n + 1],
