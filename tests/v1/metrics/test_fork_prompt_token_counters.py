@@ -202,11 +202,11 @@ def test_none_and_empty_stats_edges(prom):
     )
 
 
-def test_iteration_path_keeps_generation_and_lump(prom):
-    """Pin the iteration-stats branch behaviour at the rebase tip: generation
-    tokens (and the lumped prompt add that the NOTE in e4072e8d58f marks as
-    vestigial) still feed their counters, and the iteration-tokens histogram
-    observes computed + generated."""
+def test_iteration_path_keeps_generation_without_prompt_lump(prom):
+    """Iteration-stats branch feeds generation + histogram ONLY: the lumped
+    prompt adds were vestigial (the NOTE in e4072e8d58f says prompt counters
+    are fed per scheduler step) and double-counted once the per-step feed
+    landed. If a future edit re-adds a prompt inc here, this test fails."""
     logger, labels = prom
     it = IterationStats()
     it.num_generation_tokens = 7
@@ -215,10 +215,11 @@ def test_iteration_path_keeps_generation_and_lump(prom):
     logger.record(None, it)
 
     assert _counter("vllm:generation_tokens", labels) == 7
-    assert _counter("vllm:prompt_tokens", labels) == 1280
+    assert _counter("vllm:prompt_tokens", labels) == 0
     assert (
         _counter("vllm:prompt_tokens_by_source", labels, source="local_compute")
-        == 1280
+        == 0
     )
+    assert _counter("vllm:prompt_tokens_cached", labels) == 0
     assert _sample("vllm:iteration_tokens_total_count", labels) == 1
     assert _sample("vllm:iteration_tokens_total_sum", labels) == 1287

@@ -1308,14 +1308,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_watermark["not_watermarked"][engine_idx].inc(
                 iteration_stats.num_not_watermarked_reqs
             )
-        self.counter_prompt_tokens[engine_idx].inc(iteration_stats.num_prompt_tokens)
-        # Labeled prompt token counters by source
-        pts = iteration_stats.prompt_token_stats
-        for source in PromptTokenStats.ALL_SOURCES:
-            self.counter_prompt_tokens_by_source[source][engine_idx].inc(
-                pts.get_by_source(source)
-            )
-        self.counter_prompt_tokens_cached[engine_idx].inc(pts.cached_tokens)
         # NOTE: prompt-token counters (vllm:prompt_tokens, *_by_source,
         # *_cached) are now fed per scheduler step from scheduler_stats above,
         # not from the lumped iteration_stats (which only carries a prompt's
