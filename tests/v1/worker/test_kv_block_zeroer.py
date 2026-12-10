@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""KV block zeroing regressions.
+
+Ported to the v0.35 kv-cache API after the rebase (the ``SlidingWindowSpec``
+dataclass was dropped; virtual splitting is now spec-generic), and extended
+with the fork's mamba-state coverage (commit 50db960a226, "Zero mamba state
+blocks on (re)allocation") at the bottom of the file.
+"""
 
 import math
 from types import SimpleNamespace
@@ -9,9 +16,11 @@ import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    MambaSpec,
 )
 from vllm.v1.worker import utils as worker_utils
 from vllm.v1.worker.utils import (
@@ -257,12 +266,13 @@ def test_virtual_block_split_zeroes_every_sub_block():
     # Two kernel blocks per logical block, interleaved with a neighbor view
     # (column 1) that must survive.
     pool = torch.ones((num_blocks * 2, 2, page), dtype=torch.int32, device=device)
-    spec = SlidingWindowSpec(
+    # v0.35 dropped SlidingWindowSpec; virtual splitting is spec-generic, so
+    # a plain AttentionSpec exercises the same ratio path.
+    spec = AttentionSpec(
         block_size=2,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.int32,
-        sliding_window=2,
     )
     zeroer = KVBlockZeroer(
         device,
@@ -457,3 +467,214 @@ def test_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
             assert (view[b].view(torch.int8) == 1).all(), layout
     zero_bytes = int((raw == 0).sum().item())
     assert zero_bytes == num_layers * spec.page_size_bytes, layout
+
+
+# ---------------------------------------------------------------------------
+# fork regression: [Bugfix][Mamba] Zero mamba state blocks on (re)allocation
+# (commit 50db960a226)
+#
+# Before the fix, three links of the mamba zeroing chain were broken:
+#   * MambaManager.zeroes_new_blocks was False, so the scheduler never
+#     recorded freshly (re)allocated mamba state blocks;
+#   * MambaManager.allocate_new_blocks (align mode) called
+#     block_pool.get_new_blocks directly, bypassing the base-class recording;
+#   * KVBlockZeroer only walked AttentionSpec groups and skipped the tuple
+#     kv_cache bindings mamba layers register (conv / recurrent / RecoverSSM
+#     records), so even a recorded id zeroed nothing.
+# A reallocated mamba state block was therefore read back with the previous
+# tenant's bytes (state poisoning after aborted prefills on hybrid models).
+# ---------------------------------------------------------------------------
+
+
+def _mamba_spec() -> MambaSpec:
+    return MambaSpec(
+        block_size=4,
+        shapes=((2, 3), (8,)),
+        dtypes=(torch.float16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
+def test_mamba_spec_group_is_walked_and_tuple_binding_is_unpacked():
+    """The zeroer covers MambaSpec groups and unpacks tuple-valued bindings."""
+    device = torch.device(DEVICE)
+    num_blocks = 4
+    conv = torch.ones((num_blocks, 2, 3), dtype=torch.float16, device=device)
+    recurrent = torch.ones((num_blocks, 8), dtype=torch.float32, device=device)
+    recover_records = torch.ones((num_blocks, 6), dtype=torch.int32, device=device)
+    layer_name = "decoder.layers.0.linear_attn"
+    zeroer = KVBlockZeroer(
+        device,
+        attn_groups_iter=[
+            AttentionGroup(None, [layer_name], _mamba_spec(), kv_cache_group_id=0)
+        ],
+        kernel_block_sizes=[4],
+        static_forward_context={
+            # Mamba layers bind a tuple of state tensors, not a single view.
+            layer_name: SimpleNamespace(kv_cache=(conv, recurrent, recover_records)),
+        },
+        num_blocks=num_blocks,
+    )
+
+    zeroer.zero_block_ids([[2]])
+    torch.accelerator.synchronize()
+
+    for state in (conv, recurrent, recover_records):
+        assert torch.all(state[2] == 0), "newly allocated state block must be zeroed"
+        for live in (0, 1, 3):
+            assert torch.all(state[live] == 1), f"block {live} must survive"
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
+def test_mamba_binding_skips_non_tensor_entries_and_other_devices():
+    device = torch.device(DEVICE)
+    num_blocks = 4
+    conv = torch.ones((num_blocks, 2, 3), dtype=torch.float16, device=device)
+    layer_name = "decoder.layers.0.linear_attn"
+    zeroer = KVBlockZeroer(
+        device,
+        attn_groups_iter=[
+            AttentionGroup(None, [layer_name], _mamba_spec(), kv_cache_group_id=0)
+        ],
+        kernel_block_sizes=[4],
+        static_forward_context={
+            layer_name: SimpleNamespace(
+                kv_cache=(
+                    conv,
+                    None,  # bound slot without a tensor: skipped, not crashed
+                    torch.ones((num_blocks, 8), dtype=torch.float32, device="cpu"),
+                )
+            ),
+        },
+        num_blocks=num_blocks,
+    )
+
+    zeroer.zero_block_ids([[1]])
+    torch.accelerator.synchronize()
+    assert torch.all(conv[1] == 0)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
+def test_mamba_group_ids_stay_group_scoped_against_attention_group():
+    """A mamba group's ids must not zero the identically numbered attention
+    block (the per-group segment table from #50576 applies to MambaSpec too)."""
+    device = torch.device(DEVICE)
+    num_blocks = 4
+    attn_layer, mamba_layer = "draft.self_attn", "decoder.layers.0.linear_attn"
+    attn_storage = torch.ones((num_blocks, 1, 2, 2), dtype=torch.uint8, device=device)
+    conv = torch.ones((num_blocks, 2, 3), dtype=torch.float16, device=device)
+    recurrent = torch.ones((num_blocks, 8), dtype=torch.float32, device=device)
+    zeroer = KVBlockZeroer(
+        device,
+        attn_groups_iter=[
+            AttentionGroup(
+                None,
+                [attn_layer],
+                AttentionSpec(block_size=2, num_kv_heads=1, head_size=1,
+                              dtype=torch.uint8),
+                kv_cache_group_id=0,
+            ),
+            AttentionGroup(
+                None, [mamba_layer], _mamba_spec(), kv_cache_group_id=1
+            ),
+        ],
+        kernel_block_sizes=[2, 4],
+        static_forward_context={
+            attn_layer: SimpleNamespace(kv_cache=attn_storage),
+            mamba_layer: SimpleNamespace(kv_cache=(conv, recurrent)),
+        },
+        num_blocks=num_blocks,
+    )
+
+    # Only group 1 (mamba) got a new block.
+    zeroer.zero_block_ids([[], [3]])
+    torch.accelerator.synchronize()
+    assert torch.all(conv[3] == 0) and torch.all(recurrent[3] == 0)
+    assert torch.all(attn_storage == 1), "attention group must not zero group 1's id"
+
+
+def test_mamba_manager_declares_its_blocks_for_zeroing():
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+    )
+
+    # The fork fix flips the upstream default for MambaManager...
+    assert MambaManager.zeroes_new_blocks is True
+    # ...while the queue stays off by construction unless the worker asks
+    # for zeroing (needs_kv_cache_zeroing below), and managers that already
+    # recorded blocks are unaffected.
+    assert SingleTypeKVCacheManager.zeroes_new_blocks is True
+
+
+def _make_mamba_manager(pool, *, align: bool, needs_zeroing: bool):
+    from tests.v1.core.utils import new_kv_cache_group
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    spec = MambaManager.layer_config(
+        _mamba_spec(),
+        enable_prefix_caching=align,
+        num_speculative_blocks=1 if align else 0,
+    )
+    manager = MambaManager(
+        new_kv_cache_group(["decoder.layers.0.linear_attn"], spec),
+        block_pool=pool,
+        enable_caching=align,
+        kv_cache_group_id=0,
+        scheduler_block_size=4,
+        needs_kv_cache_zeroing=needs_zeroing,
+    )
+    return manager
+
+
+def test_align_mode_allocation_records_new_state_blocks():
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=4)
+    manager = _make_mamba_manager(pool, align=True, needs_zeroing=True)
+    assert manager.records_new_block_ids
+
+    blocks = manager.allocate_new_blocks("r", num_tokens=4,
+                                         num_tokens_main_model=4)
+    recorded = manager.take_new_block_ids()
+    handed_out = {b.block_id for b in blocks if not b.is_null}
+    assert recorded and set(recorded) == handed_out
+    # take drains: the next step sees only its own allocations.
+    assert manager.take_new_block_ids() == []
+    pool2_blocks = manager.allocate_new_blocks("r", num_tokens=8,
+                                               num_tokens_main_model=8)
+    assert set(manager.take_new_block_ids()) == {
+        b.block_id for b in pool2_blocks if not b.is_null
+    }
+
+
+def test_no_prefix_caching_allocation_records_new_state_blocks():
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=4)
+    manager = _make_mamba_manager(pool, align=False, needs_zeroing=True)
+    blocks = manager.allocate_new_blocks("r", num_tokens=6,
+                                         num_tokens_main_model=6)
+    recorded = set(manager.take_new_block_ids())
+    assert recorded == {b.block_id for b in blocks if not b.is_null}
+    assert recorded, "sanity: the request actually got fresh blocks"
+
+
+def test_recording_is_off_without_worker_zeroing_demand():
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=4)
+    manager = _make_mamba_manager(pool, align=True, needs_zeroing=False)
+    assert not manager.records_new_block_ids
+    manager.allocate_new_blocks("r", num_tokens=4, num_tokens_main_model=4)
+    assert manager.take_new_block_ids() == []
