@@ -9,8 +9,10 @@ block size.  Caching ``cache_config.block_size`` (or ``mamba_block_size``) in
 aligned 1152 on GLM-5.3-Flash.  ``add_request`` uses that value as the divisor
 when seeding a resumed request's state column, so a prefix-cache hit at 11520
 computed tokens would seed column 719 of a 228-column table: an illegal memory
-access, deterministic, and only in ``mamba_cache_mode="align"`` -- which is
-exactly what prefix caching selects.
+access, deterministic, and only in the align mode -- which is exactly what
+prefix caching selects (v0.35 removed ``CacheConfig.mamba_cache_mode``;
+align mode *is* ``cache_config.enable_prefix_caching``, see
+``vllm.v1.core.ampere_compat.mamba_cache_mode_of``).
 
 Our state reads ``self.cache_config.mamba_block_size`` at request-admission
 time, so the hazard cannot occur.  ``block_size`` is not the divisor: it is the
@@ -52,16 +54,23 @@ def test_add_request_reads_the_divisor_from_the_live_config(monkeypatch):
         self.max_num_reqs = 2
         self.rope_state = None
         self.prompt_embeds_state = None
+        # `DefaultModelState.add_request` guards on this; no MM inputs here.
+        self.mm_prefix_ranges = None
 
     monkeypatch.setattr(DefaultModelState, "__init__", base_init)
+    # v0.35: align mode is prefix caching (no `mamba_cache_mode` field).
     cache_config = SimpleNamespace(
         block_size=16,
         mamba_block_size=16,
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
         use_kda_recoverssm=False,
     )
     state = mamba_hybrid.MambaHybridModelState(
-        SimpleNamespace(cache_config=cache_config),
+        SimpleNamespace(
+            cache_config=cache_config,
+            num_speculative_tokens=0,
+            use_replayssm_trackers=False,
+        ),
         model=None,
         encoder_cache=None,
         device=torch.device("cpu"),
@@ -75,9 +84,10 @@ def test_add_request_reads_the_divisor_from_the_live_config(monkeypatch):
 
 def test_align_mode_keeps_the_two_block_sizes_equal():
     """Alignment writes the aligned block size into ``mamba_block_size``, the
-    divisor ``add_request`` reads."""
+    divisor ``add_request`` reads.  v0.35 gates the align branch on
+    ``enable_prefix_caching`` (the successor of ``mamba_cache_mode == "align"``)."""
     src = inspect.getsource(interface.Platform._align_hybrid_block_size)
-    assert 'if cache_config.mamba_cache_mode == "align":' in src
+    assert "if cache_config.enable_prefix_caching:" in src
     assert "cache_config.mamba_block_size = cache_config.block_size" in src
 
 

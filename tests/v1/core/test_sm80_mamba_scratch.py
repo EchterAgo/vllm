@@ -1,18 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mamba speculative scratch as the fork's KV planning charges it
-(vllm.ampere_bootstrap/kv_planning.py): only running requests hold it, and it is exactly
-the scratch part of the spec's footprint."""
+(vllm/v1/core/ampere_kv_planning.py): only running requests hold it, and it
+is exactly the scratch part of the spec's footprint.
+
+v0.35 port: the align mode and the draft-position state pages moved from
+``MambaSpec`` to ``MambaManager.Params`` (upstream removal #63830); the
+per-request footprint of a group is now the layer config's
+``max_memory_usage_bytes`` (manager policy x layout), and the group-level
+scratch view is ``_group_scratch_blocks``. The spec-level
+``speculative_scratch_bytes`` still answers for non-Mamba specs (0) and
+charges only what a bare spec carries (in-flight states, flag-gated)."""
 
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
-from vllm.v1.core.ampere_kv_planning import speculative_scratch_bytes
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
+from vllm.v1.core.ampere_kv_planning import (
+    _group_scratch_blocks,
+    speculative_scratch_bytes,
+)
 
 pytestmark = pytest.mark.cpu_test
+
+
+def _mamba_group(block_size: int, num_speculative_blocks: int):
+    spec = MambaSpec(
+        block_size=block_size,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+    )
+    # v0.35: align mode + draft-position pages are the group's manager policy.
+    layer_config = MambaManager.layer_config(
+        spec,
+        enable_prefix_caching=True,
+        num_speculative_blocks=num_speculative_blocks,
+    )
+    return spec, new_kv_cache_group(["mamba_layer"], layer_config)
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [0, 3])
@@ -28,17 +55,11 @@ def test_mamba_speculative_scratch_bounded_by_running_requests(
     """
     block_size = 1152
     max_num_seqs = 8
-    spec = MambaSpec(
-        block_size=block_size,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        num_speculative_blocks=num_speculative_blocks,
-    )
+    _, group = _mamba_group(block_size, num_speculative_blocks)
     pool = BlockPool(num_gpu_blocks=4096, enable_caching=False, hash_block_size=128)
     manager = MambaManager(
-        spec,
-        block_pool=pool,
+        group,
+        pool,
         enable_caching=False,
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
@@ -80,7 +101,7 @@ def test_mamba_speculative_scratch_bounded_by_running_requests(
 
 
 def test_mamba_speculative_scratch_bytes_matches_spec():
-    """`speculative_scratch_bytes` is exactly the scratch part of the footprint."""
+    """`_group_scratch_blocks` is exactly the scratch part of the footprint."""
     from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 
     model_config = ModelConfig(
@@ -96,24 +117,28 @@ def test_mamba_speculative_scratch_bytes_matches_spec():
             is_encoder_decoder=model_config.is_encoder_decoder,
             async_scheduling=False,
         ),
-        cache_config=CacheConfig(block_size=16, mamba_cache_mode="align"),
+        # v0.35: align mode is prefix caching (no `mamba_cache_mode` field).
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
     )
     for num_speculative_blocks in (0, 1, 3):
-        spec = MambaSpec(
-            block_size=1152,
-            shapes=((8, 128),),
-            dtypes=(torch.float32,),
-            mamba_cache_mode="align",
-            num_speculative_blocks=num_speculative_blocks,
-        )
-        scratch = speculative_scratch_bytes(spec, vllm_config)
+        spec, group = _mamba_group(1152, num_speculative_blocks)
+        from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+
+        lc = KVCacheLayerConfig(group.manager_config, spec)
+        scratch = _group_scratch_blocks(group, vllm_config) * spec.page_size_bytes
         assert scratch == num_speculative_blocks * spec.page_size_bytes
         assert (
-            spec.max_memory_usage_bytes(vllm_config) - scratch
+            lc.max_memory_usage_bytes(vllm_config) - scratch
             == 2 * spec.page_size_bytes
         )
-    # Specs without speculative scratch report zero.
-    full = FullAttentionSpec(
+        # The spec-level view of a v0.35 MambaSpec carries no draft pages
+        # (they live in the group's params); with the in-flight flag off it
+        # reports zero, leaving the reservation to the group-level view.
+        assert speculative_scratch_bytes(spec, vllm_config) == 0
+    # Groups whose manager is not Mamba carry no scratch at all.
+    full = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
     assert speculative_scratch_bytes(full, vllm_config) == 0
+    full_group = new_kv_cache_group(["full"], full)
+    assert _group_scratch_blocks(full_group, vllm_config) == 0
