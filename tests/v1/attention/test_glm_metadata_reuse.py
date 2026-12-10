@@ -2,6 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU coverage of GLM graph/dummy and variable-draft metadata across groups.
 
+v0.35: the align mode and the draft-state page count left ``MambaSpec`` for
+the group's ``MambaManager.Params``; the builder reads its page count from
+``get_mamba_num_speculative_blocks(vllm_config)``, so the per-case values are
+stamped there, and ``mamba_get_block_table_tensor`` takes
+``(enable_prefix_caching, num_speculative_blocks)`` where the v0.34 call took
+the ``mamba_cache_mode`` string.
+
 Use byte-exact checkpoint configs, the real GDN builders of the GLM KDA
 layers, Mamba hybrid kwargs and MRV2 dispatch. Only CUDA allocation is
 redirected to CPU; no builder, metadata, recovery wrapper or reuse
@@ -20,7 +27,9 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
@@ -114,11 +123,22 @@ def test_glm_metadata_group_ownership(
     config = _vllm_config("glm53_flash", tp, pp, with_dflash=True)
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
     config.compilation_config.max_cudagraph_capture_size = 64
-    config.cache_config.mamba_cache_mode = cache_mode
+    # v0.35: align mode is prefix caching.
+    config.cache_config.enable_prefix_caching = cache_mode == "align"
     assert config.use_v2_model_runner
     text = config.model_config.hf_text_config
     assert text.linear_num_heads // tp == (16 if tp == 4 else 64)
     num_spec = config.num_speculative_tokens
+    num_state_blocks = 0 if recover else num_spec
+    # The v0.34 per-spec `num_speculative_blocks` is the builder's config-level
+    # value in v0.35; stamp the per-case one where the builder reads it.
+    from vllm.v1.attention.backends import gdn_attn
+
+    monkeypatch.setattr(
+        gdn_attn,
+        "get_mamba_num_speculative_blocks",
+        lambda _vc: num_state_blocks,
+    )
     spec = MambaSpec(
         block_size=16,
         shapes=MambaStateShapeCalculator.kda_state_shape(
@@ -129,8 +149,11 @@ def test_glm_metadata_group_ownership(
         ),
         dtypes=(torch.bfloat16, torch.bfloat16),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode=cache_mode,
-        num_speculative_blocks=0 if recover else num_spec,
+    )
+    mamba_layer_config = MambaManager.layer_config(
+        spec,
+        enable_prefix_caching=cache_mode == "align",
+        num_speculative_blocks=num_state_blocks,
     )
     backend = _glm_kda_backend()
     builder_cls = backend.get_builder_cls()
@@ -166,10 +189,16 @@ def test_glm_metadata_group_ownership(
         for b, table in zip(builders, tables):
             if hasattr(b, "mamba_aligned_state_indices"):
                 b.mamba_aligned_state_indices = mamba_get_block_table_tensor(
-                    table, common.seq_lens, spec, cache_mode
+                    table,
+                    common.seq_lens,
+                    spec,
+                    cache_mode == "align",
+                    b.num_speculative_blocks,
                 )
     kv_config = KVCacheConfig(
-        10000, [], [KVCacheGroupSpec(g.layer_names, spec) for g in groups]
+        10000,
+        [],
+        [new_kv_cache_group(g.layer_names, mamba_layer_config) for g in groups],
     )
     actual = build_attn_metadata(
         attn_groups=[[g] for g in groups],
@@ -195,7 +224,11 @@ def test_glm_metadata_group_ownership(
         ref = builder_cls(spec, b.layer_names, config, torch.device("cuda"))
         if cache_mode == "align" and hasattr(ref, "mamba_aligned_state_indices"):
             ref.mamba_aligned_state_indices = mamba_get_block_table_tensor(
-                table, common.seq_lens, spec, cache_mode
+                table,
+                common.seq_lens,
+                spec,
+                cache_mode == "align",
+                ref.num_speculative_blocks,
             )
         ref_common = common.replace(block_table_tensor=table)
         expected = (
