@@ -576,50 +576,33 @@ class Qwen4ExpQSAImpl(
     ) -> None:
         # Store per-(token, head) quantized K/V and their scales through the core
         # kernel; the QSA attention kernel reads them back.
-        if not self._pth:
-            return super().do_kv_cache_update(
-                layer, key, value, kv_cache, slot_mapping
+        if self._pth:
+            from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+                triton_reshape_and_cache_flash_per_token_head_quant,
             )
-        from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
-            triton_reshape_and_cache_flash_per_token_head_quant,
-        )
 
-        key_cache, value_cache, k_scale, v_scale = self._pth_caches(kv_cache)
-        triton_reshape_and_cache_flash_per_token_head_quant(
-            key,
-            value,
-            key_cache,
-            value_cache,
-            k_scale,
-            v_scale,
-            slot_mapping,
-            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
-        )
-
-    def do_kv_cache_update(
-        self,
-        layer: torch.nn.Module,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> None:
-        """Scatter K/V using the same layout and scales as the fused writer."""
-        cache_head_size = self.cache_head_size
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+            key_cache, value_cache, k_scale, v_scale = self._pth_caches(kv_cache)
+            triton_reshape_and_cache_flash_per_token_head_quant(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                k_scale,
+                v_scale,
+                slot_mapping,
+                kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            )
+            return
         if self.is_nvfp4:
+            cache_head_size = self.cache_head_size
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                cache_head_size, dim=-1
+            )
             qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
             return
-        ops.reshape_and_cache_flash(
-            key,
-            value,
-            key_cache,
-            value_cache,
-            slot_mapping,
-            self.kv_cache_dtype,
-            layer._k_scale,
-            layer._v_scale,
+        return super().do_kv_cache_update(
+            layer, key, value, kv_cache, slot_mapping
         )
 
     def forward(

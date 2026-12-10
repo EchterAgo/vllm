@@ -145,7 +145,9 @@ def test_impl_selects_pth_only_for_per_token_head_dtypes():
 
 
 def test_impl_rejects_cache_dtypes_without_a_read_path():
-    for bad in ("int4_per_token_head", "nvfp4", "float8_e5m2"):
+    # nvfp4 now has a read path (rc1 added NVFP4 QSA), so it is no longer a
+    # "dtype without a read path"; only the genuinely unsupported dtypes remain.
+    for bad in ("int4_per_token_head", "float8_e5m2"):
         with pytest.raises(NotImplementedError, match="BF16, FP8-e4m3"):
             _impl(bad)
 
@@ -254,12 +256,17 @@ def _pth_tensors(rows, q_heads, kv_heads, head_dim, sel):
     scales = torch.ones(blocks, page, kv_heads, dtype=torch.float32)
     k_cache = kv_cache.transpose(1, 2).split(head_dim + PAD, dim=-1)[0]
     v_cache = kv_cache.transpose(1, 2).split(head_dim + PAD, dim=-1)[1]
-    idx = torch.zeros(rows, sel + 1, dtype=torch.int32)
+    # rc1 block-ID mode: indices are [rows, block_topk] block IDs (with
+    # compress_ratio=1 each block is one token, resolved via the block table,
+    # matching the old packed logical-token form); the valid count comes from
+    # `positions`, not an inline column.
+    idx = torch.zeros(rows, sel, dtype=torch.int32)
+    pos = torch.full((rows,), sel - 1, dtype=torch.int64)
     table = torch.zeros(rows, 1, dtype=torch.int32)
     t2r = torch.zeros(rows, dtype=torch.int32)
     gate = torch.zeros(rows, q_heads, head_dim, dtype=torch.bfloat16)
     out = torch.empty(rows, q_heads, head_dim, dtype=torch.bfloat16)
-    return q, k_cache, v_cache, scales, idx, table, t2r, gate, out
+    return q, k_cache, v_cache, scales, idx, pos, table, t2r, gate, out
 
 
 def test_int8_cache_is_not_the_fp8_path(monkeypatch):
@@ -290,12 +297,13 @@ def test_int8_cache_is_not_the_fp8_path(monkeypatch):
     monkeypatch.setattr(qsa_ops, "_qsa_merge_splitk_kernel", merge_rec)
 
     rows, q_heads, kv_heads, head_dim, sel = 4, 8, 2, HEAD_DIM, 32
-    q, kc, vc, scales, idx, table, t2r, gate, out = _pth_tensors(
+    q, kc, vc, scales, idx, pos, table, t2r, gate, out = _pth_tensors(
         rows, q_heads, kv_heads, head_dim, sel
     )
     got = qsa_ops.qsa_sparse_paged_attention(
         q, kc, vc, idx, table, t2r, False, out,
         k_scale=scales, v_scale=scales.clone(), output_gate=gate,
+        positions=pos, compress_ratio=1,
     )
     # The real _qsa_sparse_paged_splitk runs (kernel launches are stubbed).
     assert got is out
@@ -320,6 +328,7 @@ def test_int8_cache_is_not_the_fp8_path(monkeypatch):
     qsa_ops.qsa_sparse_paged_attention(
         q8, kc8, kc8.clone(), idx, table, t2r, False, out,
         k_scale=1.0, v_scale=1.0, output_gate=gate,
+        positions=pos, compress_ratio=1,
     )
     assert sel_cfg_calls[0][0][4] is True
     _, fp8_args, fp8_kwargs = main_rec.launches[0]
@@ -432,8 +441,11 @@ def test_int8_per_token_head_attention_matches_dequantized_reference():
         torch.stack([torch.randperm(store_tokens, generator=gen)[:sel] for _ in range(rows)])
         .int()
     )
-    counts = torch.full((rows, 1), sel, dtype=torch.int32)
-    packed = torch.cat([idx_logical, counts], dim=1).to(DEVICE)
+    # rc1 block-ID mode: pass the logical token indices directly as block IDs
+    # (compress_ratio=1 => each block is one token, resolved via the block
+    # table exactly as the old packed form); the count comes from positions.
+    packed = idx_logical.to(DEVICE)
+    pos = torch.full((rows,), sel - 1, dtype=torch.int64, device=DEVICE)
     table = (
         torch.arange(blocks, dtype=torch.int32).repeat(rows, 1).to(DEVICE)
     )
@@ -446,6 +458,7 @@ def test_int8_per_token_head_attention_matches_dequantized_reference():
     got = qsa_ops.qsa_sparse_paged_attention(
         q, key_cache, value_cache, packed, table, t2r, False, out,
         k_scale=k_scale_cache, v_scale=v_scale_cache, output_gate=gate,
+        positions=pos, compress_ratio=1,
     )
     assert got is out
     assert torch.isfinite(got.float()).all()
@@ -499,24 +512,42 @@ def test_int8_head_dim_from_padded_page_wrapper_gate():
     qsa_ops._qsa_sparse_paged_splitk = lambda *a, **k: "dispatched"
     try:
         rows, q_heads, kv_heads, head_dim, sel = 2, 4, 2, HEAD_DIM, 4
-        q, kc, vc, scales, idx, table, t2r, gate, out = _pth_tensors(
+        q, kc, vc, scales, idx, pos, table, t2r, gate, out = _pth_tensors(
             rows, q_heads, kv_heads, head_dim, sel
         )
         # Quant + padded page: fine.
         qsa_ops.qsa_sparse_paged_attention(
             q, kc, vc, idx, table, t2r, False, out,
             k_scale=scales, v_scale=scales, output_gate=gate,
+            positions=pos, compress_ratio=1,
         )
         # Exact-dim bf16 cache: fine.
         qbf = torch.zeros(rows, q_heads, head_dim, dtype=torch.bfloat16)
         kbf = torch.zeros(2, 4, kv_heads, head_dim, dtype=torch.bfloat16)
         qsa_ops.qsa_sparse_paged_attention(
             qbf, kbf, kbf.clone(), idx, table, t2r, False, out, output_gate=gate,
+            positions=pos, compress_ratio=1,
         )
         # Padded dims WITHOUT quant: rejected (q dim < cache dim, no scales).
         with pytest.raises(ValueError, match="grouped-query heads"):
             qsa_ops.qsa_sparse_paged_attention(
                 qbf, kc, vc, idx, table, t2r, False, out, output_gate=gate,
+                positions=pos, compress_ratio=1,
             )
     finally:
         qsa_ops._qsa_sparse_paged_splitk = orig
+
+
+def test_no_duplicate_do_kv_cache_update_definition():
+    """The rebase lineage once carried a plain do_kv_cache_update AFTER the
+    _pth dispatch in Qwen4ExpQSAImpl; Python bound the later def, silently
+    killing the per-token-head quant store path. Pin: exactly one def in the
+    class body, and it must be the _pth-aware one."""
+    import inspect
+
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    src = inspect.getsource(Qwen4ExpQSAImpl)
+    assert src.count("def do_kv_cache_update") == 1
+    body = src.split("def do_kv_cache_update", 1)[1]
+    assert "_pth" in body.split("def ", 1)[0]
