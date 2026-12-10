@@ -520,3 +520,18 @@ def test_int8_head_dim_from_padded_page_wrapper_gate():
             )
     finally:
         qsa_ops._qsa_sparse_paged_splitk = orig
+
+
+def test_no_duplicate_do_kv_cache_update_definition():
+    """The rebase lineage once carried a plain do_kv_cache_update AFTER the
+    _pth dispatch in Qwen4ExpQSAImpl; Python bound the later def, silently
+    killing the per-token-head quant store path. Pin: exactly one def in the
+    class body, and it must be the _pth-aware one."""
+    import inspect
+
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    src = inspect.getsource(Qwen4ExpQSAImpl)
+    assert src.count("def do_kv_cache_update") == 1
+    body = src.split("def do_kv_cache_update", 1)[1]
+    assert "_pth" in body.split("def ", 1)[0]
