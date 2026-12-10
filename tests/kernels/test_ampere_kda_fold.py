@@ -624,7 +624,9 @@ def _real_config_build(monkeypatch, fold, cache_mode, query_lens, prefill):
     from vllm.models.glm5next.ampere.ops.kda import recover as kr
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
+    from tests.v1.core.utils import new_kv_cache_group
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
     from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
     from vllm.v1.worker.utils import AttentionGroup
@@ -643,7 +645,13 @@ def _real_config_build(monkeypatch, fold, cache_mode, query_lens, prefill):
     config = _vllm_config("glm53_flash", 4, 1, with_dflash=True)
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
     config.compilation_config.max_cudagraph_capture_size = 64
-    config.cache_config.mamba_cache_mode = cache_mode
+    # v0.35: align mode is prefix caching; the draft-state page count is a
+    # builder/config value read through get_mamba_num_speculative_blocks, so
+    # the v0.34 per-spec `num_speculative_blocks=0` is stamped there.
+    config.cache_config.enable_prefix_caching = cache_mode == "align"
+    from vllm.v1.attention.backends import gdn_attn
+    monkeypatch.setattr(
+        gdn_attn, "get_mamba_num_speculative_blocks", lambda _vc: 0)
     text = config.model_config.hf_text_config
     num_spec = config.num_speculative_tokens
     spec = MambaSpec(
@@ -652,8 +660,12 @@ def _real_config_build(monkeypatch, fold, cache_mode, query_lens, prefill):
             tp_world_size=4, num_heads=text.linear_num_heads,
             head_dim=text.linear_head_dim, num_spec=num_spec),
         dtypes=(torch.bfloat16, torch.bfloat16),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode=cache_mode, num_speculative_blocks=0)
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN)
+    mamba_layer_config = MambaManager.layer_config(
+        spec,
+        enable_prefix_caching=cache_mode == "align",
+        num_speculative_blocks=0,
+    )
     fc = config.compilation_config.static_forward_context
     pool = torch.zeros(8, 3, 1, kr.WS_T, 1, 1)
     names = [[f"layer.{g}.{i}" for i in range(2)] for g in range(4)]
@@ -681,8 +693,9 @@ def _real_config_build(monkeypatch, fold, cache_mode, query_lens, prefill):
         num_decode_draft_tokens_cpu=drafts)
     groups = [AttentionGroup(backend, b.layer_names, spec, g, metadata_builders=[b])
               for g, b in enumerate(builders)]
-    kv_config = KVCacheConfig(10000, [], [KVCacheGroupSpec(g.layer_names, spec)
-                                          for g in groups])
+    kv_config = KVCacheConfig(
+        10000, [], [new_kv_cache_group(g.layer_names, mamba_layer_config)
+                    for g in groups])
     attn = build_attn_metadata(
         attn_groups=[[g] for g in groups], num_reqs=batch.batch_size,
         num_tokens=common.num_actual_tokens, query_start_loc_gpu=common.query_start_loc,

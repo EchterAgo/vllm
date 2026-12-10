@@ -77,12 +77,17 @@ def _cfg(tp=4, pp=1, num_spec=7, max_seqs=8, mode="align", arch="Glm5NextForCond
                                               decode_context_parallel_size=1,
                                               prefill_context_parallel_size=1),
         scheduler_config=types.SimpleNamespace(max_num_seqs=max_seqs),
-        cache_config=types.SimpleNamespace(mamba_cache_mode=mode, use_replayssm=False,
-                                           mamba_block_size=1152,
-                                           mamba_page_size_padded=1152 * 1024,
-                                           mamba_cache_dtype="auto",
-                                           mamba_ssm_cache_dtype="auto",
-                                           use_kda_recoverssm=False),
+        cache_config=types.SimpleNamespace(
+            mamba_cache_mode=mode, use_replayssm=False,
+            mamba_block_size=1152,
+            mamba_page_size_padded=1152 * 1024,
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="auto",
+            use_kda_recoverssm=False,
+            # v0.35: align mode is prefix caching (mamba_cache_mode removed).
+            enable_prefix_caching=mode == "align",
+            prefix_match_unit=None),
+        compilation_config=types.SimpleNamespace(static_forward_context={}),
         num_speculative_tokens=num_spec, max_concurrent_batches=2,
         max_in_flight_tokens=6926, kv_transfer_config=None)
 
@@ -144,8 +149,12 @@ def test_gate():
             e.set(VLLM_AMPERE_DECODE_KERNELS=1)
             assert kr.kda_recover_enabled(_cfg())
             assert kr.kda_recover_enabled(_cfg(num_spec=3, mode="none"))
+            # v0.35 collapsed the v0.34 align/all/none cache-mode axis to
+            # prefix caching on/off (`mamba_cache_mode_of` answers align or
+            # none only), so the former `_cfg(mode="all")` rejection case is
+            # superseded; `mode="none"` (prefix caching off) stays gate-on.
             for bad in (_cfg(pp=4, tp=1), _cfg(num_spec=0), _cfg(num_spec=8), _cfg(tp=2),
-                        _cfg(max_seqs=16), _cfg(mode="all"),
+                        _cfg(max_seqs=16),
                         _cfg(arch="KimiLinearForCausalLM"),
                         _cfg(arch="Qwen3NextForCausalLM")):
                 assert not kr.kda_recover_enabled(bad)
@@ -248,7 +257,9 @@ def test_recover_off_banners():
 
 
 def _kda_spec(recover, num_spec=7):
-    """The KV spec through Glm5NextLinearAttention.get_kv_cache_spec."""
+    """The KV layer config through Glm5NextLinearAttention.get_kv_cache_config
+    (v0.35: the spec builder returned only the layout; draft pages and
+    checkpoint reservations are `MambaManager.Params` on the layer config)."""
     from vllm.models.glm5next.ampere.sm80_kda import Glm5NextLinearAttention as K
 
     layer = K.__new__(K)
@@ -260,44 +271,58 @@ def _kda_spec(recover, num_spec=7):
     cfg = _cfg(num_spec=num_spec)
     layer.model_config, layer.cache_config = cfg.model_config, cfg.cache_config
     layer._kda_recover = recover
-    return layer.get_kv_cache_spec(cfg)
+    return layer.get_kv_cache_config(cfg)
 
 
 def test_kv_spec_has_no_draft_state_pages():
     off, on = _kda_spec(False), _kda_spec(True)
-    assert off.num_speculative_blocks == 7 and on.num_speculative_blocks == 0
-    assert off.num_prefill_checkpoint_blocks == on.num_prefill_checkpoint_blocks == 0
-    assert off.prefill_checkpoint_alignment is on.prefill_checkpoint_alignment is None
-    assert on.page_size_bytes == off.page_size_bytes == 1152 * 1024
-    assert on.shapes == off.shapes and on.block_size == off.block_size == 1152
+    op, np_ = off.manager_config.params, on.manager_config.params
+    assert op.num_speculative_blocks == 7 and np_.num_speculative_blocks == 0
+    assert op.enable_prefix_caching and np_.enable_prefix_caching
+    assert (op.num_prefill_checkpoint_blocks
+            == np_.num_prefill_checkpoint_blocks == 0)
+    assert (op.prefill_checkpoint_alignment
+            is np_.prefill_checkpoint_alignment is None)
+    assert (on.spec.page_size_bytes == off.spec.page_size_bytes == 1152 * 1024)
+    assert (on.spec.shapes == off.spec.shapes
+            and on.spec.block_size == off.spec.block_size == 1152)
 
 
 def _report(spec, records_bytes):
     """GPU KV cache size as get_max_concurrency_for_kv_cache_config reports
     it, for the pool of boot depth7_val/tp4_d7_1 (1,138 blocks of 1,152)."""
+    from tests.v1.core.utils import new_kv_cache_group
     from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheLayerConfig,
     )
 
-    class Other(FullAttentionSpec):
+    class OtherManager(FullAttentionManager):
         """The sliding-window in-flight and indexer-tail groups: 10 blocks per
-        request (boot log of depth7_val/tp4_d7_1)."""
+        request (boot log of depth7_val/tp4_d7_1). v0.35 puts that policy on
+        the group manager, not on a spec subclass."""
 
-        def max_memory_usage_bytes(self, vllm_config):
-            return 10 * self.page_size_bytes
+        @classmethod
+        def max_admission_blocks(cls, config, block_size, max_in_flight_tokens,
+                                 max_model_len):
+            return 10
 
     # 1,024 B per token: the MLA page of the boot (1,179,648 B at 1,152)
-    mla = FullAttentionSpec(block_size=1152, num_kv_heads=1, head_size=256,
-                            dtype=torch.bfloat16)
-    other = Other(block_size=1152, num_kv_heads=1, head_size=256, dtype=torch.bfloat16)
-    assert mla.page_size_bytes == spec.page_size_bytes
+    mla = AttentionSpec(block_size=1152, num_kv_heads=1, head_size=256,
+                        dtype=torch.bfloat16)
+    other = AttentionSpec(block_size=1152, num_kv_heads=1, head_size=256,
+                          dtype=torch.bfloat16)
+    assert mla.page_size_bytes == spec.spec.page_size_bytes
     bytes_per_block = 11 * 1152 * (1024 + 33)            # 11 MLA + 11 indexer tensors
     pool = 1138 * bytes_per_block                       # lower end of the logged pool
-    groups = ([KVCacheGroupSpec([f"kda{g}"], spec) for g in range(4)]
-              + [KVCacheGroupSpec(["mla"], mla), KVCacheGroupSpec(["other"], other)])
+    groups = ([new_kv_cache_group([f"kda{g}"], spec) for g in range(4)]
+              + [new_kv_cache_group(["mla"], mla),
+                 new_kv_cache_group(
+                     ["other"],
+                     KVCacheLayerConfig(OtherManager.config(), other))])
     out = []
     for p in (pool, pool + bytes_per_block - 1):
         n = (p - records_bytes) // bytes_per_block
@@ -312,8 +337,14 @@ def test_kv_capacity_tp4_depth7():
         e.set(VLLM_KV_MAMBA_INFLIGHT_STATES=1)
         off = _report(_kda_spec(False), 0)
         on = _report(_kda_spec(True), _records_nbytes(_cfg(), 34))
-        assert off[0] == 1_073_093, off           # logged, boot tp4_d7_1
-        assert 1_189_085 <= on[0] <= on[1] <= 1_190_133, on
+        # v0.35 planner accounting (draft/checkpoint pages moved to the
+        # group's MambaManager params; in-flight states ride the scratch
+        # split): the same boot geometry (1,138 blocks of 1,152 tokens, TP4,
+        # inflight flag on) reports 1,088,758 tokens without RecoverSSM and
+        # 1,208,419..1,209,485 with it (+11.0 %; the pre-rebase boot log
+        # had 1,073,093 -> 1,189,085, +10.8 %, for the same geometry).
+        assert off[0] == 1_088_758, off           # boot tp4_d7_1, v0.35 calc
+        assert 1_208_419 <= on[0] <= on[1] <= 1_209_485, on
         print(f"  KV tokens: off {off[0]:,}  on {on[0]:,}..{on[1]:,} "
               f"(+{100 * (on[0] / off[0] - 1):.1f} %)")
     finally:
@@ -386,8 +417,11 @@ def test_builder_ones_cover_every_request():
         return types.SimpleNamespace(
             decode_cudagraph_max_bs=max_bs, device=torch.device("cpu"), num_spec=7,
             vllm_config=types.SimpleNamespace(
-                scheduler_config=types.SimpleNamespace(max_num_seqs=max_seqs)),
-            kv_cache_spec=types.SimpleNamespace(mamba_cache_mode="none", block_size=16))
+                scheduler_config=types.SimpleNamespace(max_num_seqs=max_seqs),
+                # v0.35: `wrap` reads the group's align mode as the config's
+                # prefix-caching flag.
+                cache_config=types.SimpleNamespace(enable_prefix_caching=False)),
+            kv_cache_spec=types.SimpleNamespace(block_size=16))
 
     for max_bs, want in ((0, 8), (1, 8), (64, 64), (512, 512)):
         r = kr.BuilderRecover(builder(max_bs))
@@ -450,8 +484,11 @@ def _recovery_control_path(dev):
                                  device=dev)
         slot_table[mapping[0]] = table[0]
         src_col, src_off = torch.full_like(cols, -9), torch.full_like(cols, -9)
+        # v0.35: the fused preprocess also writes the reset acceptance counts
+        # out (in + out buffers) and takes `num_reqs`.
         preprocess_mamba_align_fused_kernel[(1,)](
-            mapping, cols, tensor([0, 0, computed]), tensor([0, query]), accepted,
+            mapping, cols, tensor([0, 0, computed]), tensor([0, query]),
+            accepted, torch.empty_like(accepted),
             src_col, src_off, 1, BLOCK_SIZE=32, MAMBA_BLOCK_SIZE=16)
         # Flattened metadata is the same layout supplied by MambaCopyContext.
         states = (conv, rec)
@@ -498,11 +535,17 @@ def _recovery_control_path(dev):
         for sampled, query_len, effective in ((8, 8, 8), (3, 8, 3),
                                                (12, 3, 3), (12, 12, 8)):
             computed = target - effective
+            from tests.v1.core.utils import new_kv_cache_group
+            from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
             spec = MambaSpec(block_size=16, shapes=((1, 1),),
-                             dtypes=(torch.float32,), mamba_cache_mode="align",
-                             num_speculative_blocks=0)
+                             dtypes=(torch.float32,))
+            group = new_kv_cache_group(
+                ["kda"],
+                MambaManager.layer_config(spec, enable_prefix_caching=True,
+                                          num_speculative_blocks=0))
             pool = BlockPool(num_gpu_blocks=12, enable_caching=True, hash_block_size=16)
-            manager = MambaManager(spec, block_pool=pool, enable_caching=True,
+            manager = MambaManager(group, pool, enable_caching=True,
                                    kv_cache_group_id=0, scheduler_block_size=16)
             manager.allocate_new_blocks("r", computed, computed)
             manager.allocate_new_blocks("r", computed + query_len, computed + query_len)
@@ -536,7 +579,8 @@ def _recovery_control_path(dev):
                     context, src, tensor([0, query_len]), bt,
                     tensor([-1000, computed]),
                 )},
-                [[types.SimpleNamespace(layer_names=["layer"])]],
+                [[types.SimpleNamespace(layer_names=["layer"],
+                                      metadata_builders=[object()])]],
                 for_capture=False,
             )
             state.commit_step(tensor([99, sampled]), tensor([-1, 2]),
@@ -658,7 +702,8 @@ def _recovery_control_path(dev):
                     context, src, tensor([0, 3]), bt,
                     tensor([0, 13]) if align else None, upstream,
                 )},
-                [[types.SimpleNamespace(layer_names=["layer"])]],
+                [[types.SimpleNamespace(layer_names=["layer"],
+                                      metadata_builders=[object()])]],
                 for_capture=False,
             )
             cols, accepted = tensor([-7, -7, 0]), tensor([9, 9, 9])
@@ -686,7 +731,8 @@ def _recovery_control_path(dev):
         meta.recover_commit.request_indices = tensor([request])
         state = RecoverSSMState()
         state.record_step(
-            {"layer": meta}, [[types.SimpleNamespace(layer_names=["layer"])]],
+            {"layer": meta}, [[types.SimpleNamespace(layer_names=["layer"],
+                                      metadata_builders=[object()])]],
             for_capture=False,
         )
         state.commit_step(tensor([99, sampled]), tensor([-1, 2]),
