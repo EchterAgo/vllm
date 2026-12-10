@@ -193,16 +193,6 @@ def test_shared_weight_loader_fills_and_compares_under_the_lock(shared_env):
     torch.testing.assert_close(view_a, table[0:4], rtol=0, atol=0)
 
 
-@pytest.mark.xfail(
-    reason=(
-        "commit intent: a server whose table differs must stop at load, not "
-        "change rows another server reads. On the image torch (2.14+cu130) "
-        "`~tensor.any(dim=1)` over uint8 yields bytes 254/255 -- every row "
-        "looks empty -- so the fill-only/compare guard silently overwrites "
-        "instead of raising. Fork-side fix: bool() the mask."
-    ),
-    strict=True,
-)
 def test_shared_weight_loader_refuses_conflicting_checkpoint(shared_env):
     emb_a = _make_mapped_embedding(0, 4)
     view_a = emb_a._map_shared_weight(4, ROW_BYTES_DIM, torch.bfloat16)
