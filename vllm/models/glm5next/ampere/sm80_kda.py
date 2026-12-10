@@ -42,7 +42,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 logger = init_logger(__name__)
 
@@ -192,13 +192,23 @@ class Glm5NextLinearAttention(glm_kda.Glm5NextLinearAttention):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Glm5NextGDNAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        spec = super().get_kv_cache_spec(vllm_config)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        layer_config = super().get_kv_cache_config(vllm_config)
         if self._kda_recover:
             # Recovery records replace draft-position state pages, not the
-            # independent prefill checkpoint reservation.
-            spec = replace(spec, num_speculative_blocks=0)
-        return spec
+            # independent prefill checkpoint reservation. v0.35 moved both
+            # from `MambaSpec` to the group's `MambaManager.Params`.
+            layer_config = replace(
+                layer_config,
+                manager_config=replace(
+                    layer_config.manager_config,
+                    params=replace(
+                        layer_config.manager_config.params,
+                        num_speculative_blocks=0,
+                    ),
+                ),
+            )
+        return layer_config
 
     def _init_kda_recover(self, config, vllm_config: VllmConfig, prefix: str) -> None:
         import re
