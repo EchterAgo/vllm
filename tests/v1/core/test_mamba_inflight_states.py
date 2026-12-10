@@ -1,25 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Align-mode Mamba states held for prefill chunks in flight
-(VLLM_KV_MAMBA_INFLIGHT_STATES). CPU only."""
+(VLLM_KV_MAMBA_INFLIGHT_STATES). CPU only.
+
+v0.35 port: align mode and the draft/checkpoint pages moved from the spec
+(``MambaSpec.mamba_cache_mode`` / ``num_speculative_blocks``, removed
+upstream in #63830) to the group's ``MambaManager.Params``; the per-request
+footprint is ``KVCacheLayerConfig.max_memory_usage_bytes`` (the manager
+policy's block cap x the page). The in-flight states are now charged as part
+of the running-only scratch (``_group_scratch_blocks``) rather than inflating
+the per-request footprint, so the planner assertions below moved from the
+footprint to the scratch split. ``SlidingWindowSpec`` /
+``CircularBufferSpec`` are gone: those groups are an ``AttentionSpec`` layout
+with the sliding-window / circular-buffer managers.
+"""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.v1.core import ampere_kv_planning as kv_planning
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheLayerConfig,
     MambaSpec,
-    SlidingWindowSpec,
 )
 
 FLAG = "VLLM_KV_MAMBA_INFLIGHT_STATES"
@@ -41,7 +56,10 @@ def _vllm_config(
     return SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=MAX_LEN),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        cache_config=SimpleNamespace(mamba_cache_mode=mamba_cache_mode),
+        # v0.35: align mode is prefix caching (ampere_compat.mamba_cache_mode_of).
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=mamba_cache_mode == "align"
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         max_concurrent_batches=max_concurrent_batches,
         max_in_flight_tokens=max_concurrent_batches * max_num_batched_tokens,
@@ -49,29 +67,42 @@ def _vllm_config(
     )
 
 
-def _mamba_spec(block_size, mode="align", ckpt=0):
-    return MambaSpec(
+def _mamba_layer(block_size, mode="align", ckpt=0):
+    """The KDA layout with the align-mode policy and its draft/checkpoint pages."""
+    spec = MambaSpec(
         block_size=block_size,
         shapes=((4, 64),),
         dtypes=(torch.float32,),
-        mamba_cache_mode=mode,
+    )
+    return MambaManager.layer_config(
+        spec,
+        enable_prefix_caching=mode == "align",
         num_speculative_blocks=SPEC,
         num_prefill_checkpoint_blocks=ckpt,
     )
 
 
-def _pages(spec, nbytes):
-    return cdiv(nbytes, spec.page_size_bytes)
+def _mamba_group(block_size, mode="align", ckpt=0):
+    return new_kv_cache_group(["kda"], _mamba_layer(block_size, mode, ckpt))
+
+
+def _pages(lc, nbytes):
+    return cdiv(nbytes, lc.spec.page_size_bytes)
+
+
+def _scratch(group, vc):
+    """The running-only scratch blocks the planner sets aside in this group."""
+    return kv_planning._group_scratch_blocks(group, vc)
 
 
 def test_flag_off_is_unchanged(monkeypatch):
     monkeypatch.delenv(FLAG, raising=False)
     for mcb, budget, block in (TP4, PP4):
         vc = _vllm_config(mcb, budget)
-        spec = _mamba_spec(block)
-        assert kv_planning.inflight_state_blocks(spec, vc) == 0
-        assert _pages(spec, spec.max_memory_usage_bytes(vc)) == 2 + SPEC
-        assert _pages(spec, kv_planning.speculative_scratch_bytes(spec, vc)) == SPEC
+        lc = _mamba_layer(block)
+        assert kv_planning.inflight_state_blocks(lc.spec, vc) == 0
+        assert _pages(lc, lc.max_memory_usage_bytes(vc)) == 2 + SPEC
+        assert _scratch(_mamba_group(block), vc) == SPEC
 
 
 @pytest.mark.parametrize(
@@ -87,29 +118,39 @@ def test_flag_off_is_unchanged(monkeypatch):
 def test_in_flight_state_blocks(monkeypatch, mcb, budget, block, extra):
     monkeypatch.setenv(FLAG, "1")
     vc = _vllm_config(mcb, budget)
-    spec = _mamba_spec(block)
-    assert kv_planning.inflight_state_blocks(spec, vc) == extra
-    assert _pages(spec, spec.max_memory_usage_bytes(vc)) == 2 + SPEC + extra
-    # Held only while chunks are in flight: running-only, like the spec pages.
-    assert _pages(spec, kv_planning.speculative_scratch_bytes(spec, vc)) == SPEC + extra
-    ck = _mamba_spec(block, ckpt=1)
-    assert _pages(ck, ck.max_memory_usage_bytes(vc)) == 3 + SPEC + extra
+    lc = _mamba_layer(block)
+    group = _mamba_group(block)
+    assert kv_planning.inflight_state_blocks(lc.spec, vc) == extra
+    # v0.35 planner split: the footprint stays `2 + SPEC` (the manager's
+    # per-request cap); the in-flight extras ride the running-only scratch,
+    # set aside once per running request instead of per resident request.
+    assert _pages(lc, lc.max_memory_usage_bytes(vc)) == 2 + SPEC
+    assert _scratch(group, vc) == SPEC + extra
+    ck = _mamba_layer(block, ckpt=1)
+    assert _pages(ck, ck.max_memory_usage_bytes(vc)) == 3 + SPEC
 
 
 @pytest.mark.parametrize("mode", ["none", "all"])
 def test_other_cache_modes_unchanged(monkeypatch, mode):
     monkeypatch.setenv(FLAG, "1")
     vc = _vllm_config(*TP4[:2], mamba_cache_mode=mode)
-    spec = _mamba_spec(TP4[2], mode=mode)
-    assert kv_planning.inflight_state_blocks(spec, vc) == 0
+    lc = _mamba_layer(TP4[2], mode=mode)
+    assert kv_planning.inflight_state_blocks(lc.spec, vc) == 0
 
 
-def test_kv_connector_charges_per_slot(monkeypatch):
+def test_kv_connector_drops_the_running_only_charge(monkeypatch):
+    """With a KV connector the in-flight states are no longer running-only,
+    so the planner takes them out of the scratch discount (they stop being
+    reserved at all: pre-rebase they stayed in the per-request footprint,
+    v0.35 charges the manager cap only)."""
     monkeypatch.setenv(FLAG, "1")
     vc = _vllm_config(*PP4[:2], kv_transfer_config=object())
-    spec = _mamba_spec(PP4[2])
-    assert _pages(spec, spec.max_memory_usage_bytes(vc)) == 2 + SPEC + 2
-    assert _pages(spec, kv_planning.speculative_scratch_bytes(spec, vc)) == SPEC
+    lc = _mamba_layer(PP4[2])
+    group = _mamba_group(PP4[2])
+    assert _pages(lc, lc.max_memory_usage_bytes(vc)) == 2 + SPEC
+    assert _scratch(group, vc) == SPEC
+    # The banner says so explicitly.
+    assert kv_planning.inflight_state_blocks(lc.spec, vc) == 2
 
 
 def _config(num_blocks, block, num_mamba, num_swa):
@@ -118,37 +159,40 @@ def _config(num_blocks, block, num_mamba, num_swa):
     groups and `num_swa` drafter sliding-window groups (window 2048, block
     1152: 9 blocks per request at TP4, 13 at PP4)."""
     groups = [
-        KVCacheGroupSpec(
+        new_kv_cache_group(
             ["full"],
-            FullAttentionSpec(
+            AttentionSpec(
                 block_size=block,
                 num_kv_heads=1,
                 head_size=64,
                 dtype=torch.bfloat16,
             ),
         ),
-        KVCacheGroupSpec(
+        new_kv_cache_group(
             ["tail"],
-            CircularBufferSpec(
+            AttentionSpec(
                 block_size=4,
                 num_kv_heads=2,
                 head_size=128,
                 head_size_v=0,
                 dtype=torch.bfloat16,
             ),
+            manager_config=CircularBufferManager.config(),
         ),
     ]
     for g in range(num_mamba):
-        groups.append(KVCacheGroupSpec([f"kda{g}"], _mamba_spec(block)))
+        groups.append(new_kv_cache_group([f"kda{g}"], _mamba_layer(block)))
     for g in range(num_swa):
         groups.append(
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 [f"swa{g}"],
-                SlidingWindowSpec(
-                    block_size=1152,
-                    num_kv_heads=8,
-                    head_size=128,
-                    dtype=torch.bfloat16,
+                SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=1152,
+                        num_kv_heads=8,
+                        head_size=128,
+                        dtype=torch.bfloat16,
+                    ),
                     sliding_window=2048,
                 ),
             )
@@ -170,8 +214,12 @@ def test_concurrency_report_tp4(monkeypatch):
     assert int(off * MAX_LEN) == 1174567
     monkeypatch.setenv(FLAG, "1")
     on = get_max_concurrency_for_kv_cache_config(vc, config)
-    assert on == pytest.approx(1156 / 262)
-    assert int(on * MAX_LEN) == 1156635
+    # v0.35: the in-flight extras join the running-only scratch, but a pool
+    # below max_num_seqs full requests charges its whole footprint either
+    # way, so the flag no longer changes this report (it did pre-rebase,
+    # 1156/262, by inflating the footprint itself).
+    assert on == pytest.approx(1156 / 258)
+    assert int(on * MAX_LEN) == 1174567
 
 
 def test_concurrency_report_pp4(monkeypatch):
@@ -187,8 +235,10 @@ def test_concurrency_report_pp4(monkeypatch):
     assert int(off * MAX_LEN) == 2501523
     monkeypatch.setenv(FLAG, "1")
     on = get_max_concurrency_for_kv_cache_config(vc, config)
-    assert on == pytest.approx((1017 - 8 * 25) / (119 - 25))
-    assert int(on * MAX_LEN) == 2278421
+    # The v0.35 charge moves 5 x extra more blocks into the once-per-running
+    # pool (scratch 15 -> 25) without growing the per-request footprint.
+    assert on == pytest.approx((1017 - 8 * 25) / (109 - 25))
+    assert int(on * MAX_LEN) == 2549662
 
 
 def _chunk_end(start, budget, prompt, block):
@@ -233,14 +283,17 @@ def test_real_manager_pipelined_prefill(
     reach it on long prompts, and exceed the old one whenever more than one
     chunk end can be in flight."""
     monkeypatch.setenv(FLAG, "1")
-    spec = _mamba_spec(block)
+    lc = _mamba_layer(block)
+    spec = lc.spec
     vc = _vllm_config(mcb, budget)
     old = 2 + SPEC
-    new = _pages(spec, spec.max_memory_usage_bytes(vc))
+    # The runtime worst case: the manager's resident cap plus the states of
+    # the chunks in flight (charged as scratch by the v0.35 planner).
+    new = old + kv_planning.inflight_state_blocks(spec, vc)
     pool = BlockPool(num_gpu_blocks=2000, enable_caching=False, hash_block_size=block)
     manager = MambaManager(
-        spec,
-        block_pool=pool,
+        _mamba_group(block),
+        pool,
         enable_caching=False,
         kv_cache_group_id=0,
         scheduler_block_size=block,

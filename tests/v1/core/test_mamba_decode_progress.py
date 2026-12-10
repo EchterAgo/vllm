@@ -8,6 +8,7 @@ import torch
 from tests.v1.core.test_fair_prefill import _start_decode_streams, _step
 from tests.v1.core.sm80_utils import create_requests, create_scheduler
 from vllm.config import SpeculativeConfig
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import MambaSpec
 
 pytestmark = pytest.mark.cpu_test
@@ -42,12 +43,16 @@ def test_long_prompt_advances_beside_decodes(
         enable_prefix_caching=True,
         num_speculative_tokens=num_spec or None,
         prefill_chunk_with_decodes=cap,
-        kv_cache_spec=MambaSpec(
-            block_size=block_size, shapes=((1,),), dtypes=(torch.float32,),
-            mamba_cache_mode="align", num_speculative_blocks=num_spec,
+        # v0.35: align mode + draft pages are the group's manager params.
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(
+                block_size=block_size, shapes=((1,),), dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=num_spec,
         ),
     )
-    scheduler.need_mamba_block_aligned_split = True
+    assert scheduler.need_mamba_block_aligned_split
     spec = scheduler.vllm_config.speculative_config
     assert (spec.max_num_new_slots_for_drafting if spec else 0) == draft_slots
     decodes = _start_decode_streams(scheduler, 4)
@@ -82,12 +87,15 @@ def test_temporary_prefill_fragment_still_waits_for_a_whole_block(
         max_num_batched_tokens=512, max_num_seqs=8, max_model_len=2048,
         block_size=256, enable_prefix_caching=True,
         num_speculative_tokens=draft_slots or None,
-        kv_cache_spec=MambaSpec(
-            block_size=256, shapes=((1,),), dtypes=(torch.float32,),
-            mamba_cache_mode="align", num_speculative_blocks=draft_slots,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(
+                block_size=256, shapes=((1,),), dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=draft_slots,
         ),
     )
-    scheduler.need_mamba_block_aligned_split = True
+    assert scheduler.need_mamba_block_aligned_split
     for req_id, length in (("short", 128), ("block", 256), ("long", 1800)):
         (request,) = create_requests(
             1, num_tokens=length, max_tokens=4, block_size=256, req_ids=[req_id]
