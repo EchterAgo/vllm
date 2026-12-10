@@ -11,6 +11,10 @@ on meta from the deployed checkpoint config, with the hybrid block geometry
 the platform sets at engine start for it (1152-token blocks, KDA pages padded
 to the attention page).
 
+v0.35: layers are announced as ``KVCacheLayerConfig`` (``get_kv_cache_spec``
+became ``get_kv_cache_layer_configs``) and align mode is the config's
+``enable_prefix_caching``; the alignment contract below is unchanged.
+
 Run in a fresh process with CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1.
 """
 import pytest
@@ -36,37 +40,43 @@ _ROW_BYTES = _HEAD_DIM * torch.tensor([], dtype=torch.bfloat16).element_size()
 
 
 def _served_glm_tp4_specs(monkeypatch):
-    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
 
+    # v0.35's CUDA indexer op demands DeepGEMM at construction; this test
+    # builds on meta and executes nothing, so answer the availability probe.
+    from vllm.models.glm5next.nvidia import sparse_indexer as si
+
+    monkeypatch.setattr(si, "has_deep_gemm", lambda: True)
     _parallel_groups(monkeypatch, 4, 0)
     config = _vllm_config("glm53_flash", 4, with_dflash=True)
     cache = config.cache_config
     cache.kv_cache_layout = "BLHNC"
-    cache.mamba_cache_mode = "align"
+    # v0.35: align mode is prefix caching (`mamba_cache_mode` removed).
+    cache.enable_prefix_caching = True
     cache.block_size = cache.mamba_block_size = _BLOCK_SIZE
     cache.mamba_page_size_padded = _BLOCK_SIZE * _ROW_BYTES
     Glm5NextForCausalLM = _registered_model_cls("Glm5NextForCausalLM")
     with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
         with torch.device("meta"):
             Glm5NextForCausalLM(vllm_config=config)
-        specs = get_kv_cache_spec(config)
-    return config, specs
+        layer_configs = get_kv_cache_layer_configs(config)
+    return config, layer_configs
 
 
-def _block_stride_bytes(config, specs):
+def _block_stride_bytes(config, layer_configs):
     from vllm.v1.core import kv_cache_planning
 
-    groups = kv_cache_planning.get_kv_cache_groups(config, specs)
+    groups = kv_cache_planning.get_kv_cache_groups(config, layer_configs)
     layout = config.cache_config.get_resolved_kv_cache_layout()
     assert layout.is_block_outermost
     return kv_cache_planning._get_kv_cache_bytes_per_block(groups, layout)
 
 
-def _mla_specs(specs):
+def _mla_specs(layer_configs):
     mla = {
-        name: spec
-        for name, spec in specs.items()
-        if isinstance(spec, MLAAttentionSpec) and spec.dtype == torch.bfloat16
+        name: lc.spec
+        for name, lc in layer_configs.items()
+        if isinstance(lc.spec, MLAAttentionSpec) and lc.spec.dtype == torch.bfloat16
     }
     assert mla, "no MLA attention layer in the served GLM target"
     assert {spec.head_size for spec in mla.values()} == {_HEAD_DIM}
@@ -87,20 +97,20 @@ def _view_of_packed_cache(stride_bytes):
 def test_served_glm_mla_layers_ask_for_whole_row_blocks(monkeypatch, meta_platform):
     from vllm.v1.attention.backends.ampere.triton_mla_sparse import TritonMLASparseBackend
 
-    config, specs = _served_glm_tp4_specs(monkeypatch)
+    config, layer_configs = _served_glm_tp4_specs(monkeypatch)
     from vllm.v1.worker.gpu.attn_utils import get_layers_from_vllm_config
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
     layers = get_layers_from_vllm_config(config, AttentionLayerBase)
-    for name, spec in _mla_specs(specs).items():
+    for name, spec in _mla_specs(layer_configs).items():
         assert layers[name].get_attn_backend() is TritonMLASparseBackend
         assert spec.get_block_stride_alignment() == _ROW_BYTES
 
 
 def test_packed_block_stride_is_whole_rows(monkeypatch, meta_platform):
-    config, specs = _served_glm_tp4_specs(monkeypatch)
-    _mla_specs(specs)
-    stride = _block_stride_bytes(config, specs)
+    config, layer_configs = _served_glm_tp4_specs(monkeypatch)
+    _mla_specs(layer_configs)
+    stride = _block_stride_bytes(config, layer_configs)
     assert stride % _ROW_BYTES == 0
     rows, stride_rows = flat_kv_row_view(_view_of_packed_cache(stride), _BLOCK_SIZE)
     assert stride_rows == stride // _ROW_BYTES
@@ -119,9 +129,9 @@ def test_without_the_alignment_the_packed_stride_misaddresses(
         "customize_spec",
         classmethod(AttentionBackend.customize_spec.__func__),
     )
-    config, specs = _served_glm_tp4_specs(monkeypatch)
-    _mla_specs(specs)
-    stride = _block_stride_bytes(config, specs)
+    config, layer_configs = _served_glm_tp4_specs(monkeypatch)
+    _mla_specs(layer_configs)
+    stride = _block_stride_bytes(config, layer_configs)
     assert stride % _ROW_BYTES != 0
     with pytest.raises(AssertionError, match="not a whole number of rows"):
         flat_kv_row_view(_view_of_packed_cache(stride), _BLOCK_SIZE)
