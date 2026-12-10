@@ -15,6 +15,12 @@ The sm_80 KDA prefill exports no internal checkpoints (no checkpoint blocks)
 and RecoverSSM keeps no speculative state blocks; the DFlash boundary cache
 drops no Eagle block. TP4 (every group 1152) is the unchanged control.
 
+v0.35 data model: align mode is ``MambaManager.Params.enable_prefix_caching``
+(no per-spec ``mamba_cache_mode``, no ``register_all_kvcache_specs``), and the
+cache *policy* lives on the group's manager, not the spec subclass
+(``SlidingWindowSpec``/``FullAttentionSpec`` are gone; the sliding-window and
+full-attention groups carry ``AttentionSpec`` layouts with their managers).
+
 With the default prefix-cache retention (0: only the replay boundaries and
 shared-prefix junctions keep a state) the full block below a replay boundary
 that is not on the 4608 grid is still retained, so a prompt of 12000 or 16000
@@ -27,18 +33,19 @@ lengths.
 import pytest
 import torch
 
-from tests.v1.core.utils import create_requests
+from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import get_group_id
 from vllm.v1.core.sched.ampere.scheduler import Sm80Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     MambaSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -77,10 +84,10 @@ def _scheduler(kda_block: int, retention: int | None = None) -> Sm80Scheduler:
             is_encoder_decoder=False,
             watermark=0.0,
         ),
+        # v0.35: align mode is prefix caching (`mamba_cache_mode` removed).
         cache_config=CacheConfig(
             block_size=HIT_UNIT,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
         ),
     )
     num_blocks = 2000
@@ -90,47 +97,50 @@ def _scheduler(kda_block: int, retention: int | None = None) -> Sm80Scheduler:
         kv_cache_tensors=[],
         prefix_cache_retention_interval=retention,
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["mla"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=kda_block,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["kda"],
-                MambaSpec(
-                    block_size=kda_block,
-                    shapes=((1, 1),),
-                    dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=kda_block,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
                     num_speculative_blocks=0,
                     num_prefill_checkpoint_blocks=0,
                     prefill_checkpoint_alignment=None,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["drafter"],
-                SlidingWindowSpec(
-                    block_size=HIT_UNIT,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
+                SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=HIT_UNIT,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
                     sliding_window=2048,
                 ),
             ),
         ],
     )
-    register_all_kvcache_specs(vllm_config)
     return Sm80Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=kda_block,
         hash_block_size=HIT_UNIT,
-        log_stats=False,
+        collect_stats=False,
     )
 
 
