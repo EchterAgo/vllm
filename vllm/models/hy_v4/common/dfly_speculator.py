@@ -36,7 +36,10 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
 from .dfly_inputs import prepare_dfly_inputs, write_dfly_query_slots
-from .dfly_target_reuse import HYV4DFlyTargetReuse
+from .dfly_target_reuse import (
+    HYV4DFlyTargetReuse,
+    validate_connector_indexer_transfer,
+)
 
 if TYPE_CHECKING:
     from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
@@ -127,10 +130,11 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             "DecodeBenchConnector",
             "NixlConnector",
             "MooncakeConnector",
+            "LMCacheMPConnector",
         ):
             raise ValueError(
-                "DFly supports PD disaggregation only with NixlConnector or "
-                "MooncakeConnector"
+                "DFly supports a KV connector only with DecodeBenchConnector, "
+                "NixlConnector, MooncakeConnector or LMCacheMPConnector"
             )
         if (
             vllm_config.lora_config is not None
@@ -267,6 +271,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         )
         assert self.reuse is not None
         self.reuse.validate_groups(kv_cache_config)
+        validate_connector_indexer_transfer(
+            self.vllm_config.kv_transfer_config, kv_cache_config
+        )
         self._storage_validated = False
         self._slot_mappings = torch.full(
             (len(kv_cache_config.kv_cache_groups), self.max_num_tokens),
