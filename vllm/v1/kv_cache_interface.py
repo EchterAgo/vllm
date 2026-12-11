@@ -845,6 +845,12 @@ class KVCacheGroup:
     def layer_names(self) -> list[str]:
         return list(self.kv_cache_specs)
 
+    @property
+    def distinct_specs(self) -> tuple[KVCacheSpec, ...]:
+        """The distinct specs of the whole group's layers, for what kinds of
+        cache it holds."""
+        return tuple(dict.fromkeys(self.kv_cache_specs.values()))
+
     def for_layers(self, layers: Container[str]) -> KVCacheGroup:
         """The group holding only those of its layers in `layers`."""
         return replace(

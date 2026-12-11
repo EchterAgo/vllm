@@ -53,6 +53,14 @@ DFly supports disaggregated prefill/decode with `NixlConnector` or
 target's KV storage, so the decode instance drafts from the transferred KV. Run
 the prefill and decode instances with the same speculative config.
 
+DFly also runs with the `LMCacheMPConnector` KV-offload connector. The draft
+reads the target's sparse top-k, which the target's indexer scores against the
+index pool over the whole context, so a prefix hit must restore the index-pool
+group along with the MLA KV. `LMCacheMPConnector` transfers every
+prefix-cacheable group, including the index pool, so loaded tokens keep their
+sparse-attention indices. DFly rejects a connector whose index-pool group is not
+transferred rather than silently losing acceptance.
+
 DFly currently rejects LoRA, microbatching, other KV connectors,
 heterogeneous vocabularies, adaptive verification, and a separate draft
 attention backend.

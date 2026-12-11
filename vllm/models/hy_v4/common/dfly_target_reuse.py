@@ -9,12 +9,17 @@ from torch import nn
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.models.utils import PPMissingLayer
-from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.worker.utils import customize_attention_spec
 
 from .dfly_inputs import build_dfly_reuse_indices
 
 if TYPE_CHECKING:
+    from vllm.config.kv_transfer import KVTransferConfig
     from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
     from vllm.models.hy_v4.nvidia.dfly import HYV4DFlyForCausalLM
 
@@ -36,6 +41,42 @@ def target_kv_layer_names(
             )
         names.append(matches[0])
     return names
+
+
+def validate_connector_indexer_transfer(
+    kv_transfer: "KVTransferConfig | None",
+    config: KVCacheConfig,
+) -> None:
+    """Require a loading connector to restore the sparse-attention index pool.
+
+    DFly drafts from the target's sparse top-k, which the target's indexer
+    scores against the index pool over the whole context. When a connector
+    loads a prefix, the loaded tokens' index keys must come back with their
+    KV, or the indexer cannot select them and acceptance silently drops. A
+    group is restorable on a prefix hit only if it both participates in
+    external transfer and is prefix-cacheable, so every index-pool group must
+    satisfy both before a consumer runs DFly.
+
+    Args:
+        kv_transfer: The KV transfer config, or None when no connector is set.
+        config: The resolved KV cache configuration.
+
+    """
+    if kv_transfer is None or not kv_transfer.is_kv_consumer:
+        return
+    for group_id, group in enumerate(config.kv_cache_groups):
+        is_index_pool = any(
+            getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
+            for spec in group.distinct_specs
+        )
+        if not is_index_pool:
+            continue
+        if not group.enable_kv_transfer or not group.prefix_cacheable:
+            raise ValueError(
+                f"DFly with a KV connector requires the index-pool group {group_id} "
+                "to be transferred and prefix-cacheable so loaded tokens keep "
+                "their sparse-attention indices"
+            )
 
 
 class HYV4DFlyTargetReuse:
