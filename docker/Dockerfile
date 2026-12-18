@@ -566,6 +566,82 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     find /tmp/ep_kernels_workspace/nvshmem -name '*.a' -delete
 #################### EXTENSIONS BUILD IMAGE ####################
 
+#################### AMPERE EXTENSIONS BUILD IMAGE ####################
+# Optional sm_80 native extensions (_exl3_C, _ampere_marlin_C, _gdn_recover_C),
+# built with the standalone scripts beside their sources (not the core CMake
+# build): arch-specific, env-gated and soft-loaded, so they stay out of the
+# shared wheel.  This is its own stage (FROM base, so the same torch as `build`
+# and the wheel vllm-base installs) rather than steps inside `build`, so it
+# caches independently: `build` runs `COPY . .`, which rewrites every source's
+# mtime on any edit -- even a Python-only one -- and makes ninja recompile all
+# of these from scratch despite the persistent cache mount.  Here only `csrc/`
+# is copied, so a Python-only change leaves the whole stage cached (full skip),
+# and it builds in parallel with the wheel.  Each .so is built for sm_80 and
+# lands in /workspace/ampere-exts; vllm-base copies each next to the Python
+# module that import_module()s it.
+FROM base AS ampere-exts-build
+ARG vllm_target_device="cuda"
+
+# Parallelism: torch.utils.cpp_extension reads MAX_JOBS for `ninja -j`; the
+# scripts turn NVCC_THREADS into `nvcc --threads` and divide MAX_JOBS by it (the
+# same compute_num_jobs() setup.py uses for the core build). Passed from the same
+# build args the csrc-build stage consumes.
+ARG max_jobs=2
+ENV MAX_JOBS=${max_jobs}
+ARG nvcc_threads=8
+ENV NVCC_THREADS=$nvcc_threads
+
+WORKDIR /workspace
+# Only the extension sources + the csrc headers they include. Editing vLLM's
+# Python leaves this COPY (and the whole stage) cached; a kernel edit re-runs
+# ninja against the persistent /root/.cache/torch_extensions mount.
+COPY csrc csrc/
+
+# EXL3: vllm/model_executor/layers/quantization/exl3/_exl3_C.abi3.so. Only
+# needed to serve EXL3 checkpoints; our AWQ path does not load it.
+ARG VLLM_BUILD_EXL3=true
+RUN --mount=type=cache,target=/root/.cache/torch_extensions \
+    set -e; \
+    mkdir -p /workspace/ampere-exts; \
+    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_EXL3}" = "true" ]; then \
+        echo "Building _exl3_C (sm_80)..." && \
+        mkdir -p /workspace/ampere-exts/exl3 && \
+        python3 csrc/exl3/build_standalone.py --out /workspace/ampere-exts/exl3 \
+            --build-dir /root/.cache/torch_extensions/exl3; \
+    else echo "Skipping _exl3_C"; fi
+
+# Ampere Marlin MoE decode/prefill:
+# vllm/model_executor/layers/fused_moe/experts/ampere_marlin/_ampere_marlin_C.abi3.so.
+# Gated at runtime by VLLM_AMPERE_MARLIN_DECODE_CUDA; vLLM runs without it.
+ARG VLLM_BUILD_AMPERE_MARLIN=true
+RUN --mount=type=cache,target=/root/.cache/torch_extensions \
+    set -e; \
+    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_AMPERE_MARLIN}" = "true" ]; then \
+        echo "Building _ampere_marlin_C (sm_80)..." && \
+        mkdir -p /workspace/ampere-exts/ampere_marlin && \
+        VLLM_AMPERE_MARLIN_BUILD=1 python3 csrc/ampere_marlin/build_standalone.py \
+            --out /workspace/ampere-exts/ampere_marlin \
+            --build-dir /root/.cache/torch_extensions/ampere_marlin; \
+    else echo "Skipping _ampere_marlin_C"; fi
+
+# GDN RecoverSSM record verify (ElectroHobo W4A16 recipe):
+# vllm/models/qwen4_exp/ampere/ops/gdn/_gdn_recover_C.abi3.so, soft-loaded when
+# VLLM_GDN_RECOVER=1. Built here, not at first boot: the runtime image carries
+# only a partial CUDA toolkit (no cusparse.h & friends that torch's
+# CUDAContext.h pulls in), so a JIT build there fails; this stage has the full
+# devel toolkit, exactly where _exl3_C and _ampere_marlin_C are built.
+ARG VLLM_BUILD_GDN_RECOVER=true
+RUN --mount=type=cache,target=/root/.cache/torch_extensions \
+    set -e; \
+    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_GDN_RECOVER}" = "true" ]; then \
+        echo "Building _gdn_recover_C (sm_80)..." && \
+        mkdir -p /workspace/ampere-exts/gdn_recover && \
+        python3 csrc/gdn/build_standalone.py \
+            --out /workspace/ampere-exts/gdn_recover \
+            --build-dir /root/.cache/torch_extensions/gdn_recover; \
+    else echo "Skipping _gdn_recover_C"; fi
+#################### AMPERE EXTENSIONS BUILD IMAGE ####################
+
 #################### WHEEL BUILD IMAGE ####################
 FROM base AS build
 ARG TARGETPLATFORM
@@ -654,54 +730,9 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # when the wheel changes, without copying the wheel itself into the image.
 RUN sha256sum dist/*.whl > dist/wheel.sha256
 
-# Build the optional Ampere (sm_80) native extensions with the standalone
-# scripts (not the core CMake build): they are arch-specific, env-gated and
-# soft-loaded, so they stay out of the shared wheel. Each compiles for sm_80
-# against this stage's torch and lands a .abi3.so in a staging dir; the
-# vllm-base stage copies it next to the Python module that import_module()s it.
-# EXL3: vllm/model_executor/layers/quantization/exl3/_exl3_C.abi3.so. Only
-# needed to serve EXL3 checkpoints; our AWQ path does not load it.
-ARG VLLM_BUILD_EXL3=true
-RUN --mount=type=cache,target=/root/.cache/torch_extensions \
-    set -e; \
-    mkdir -p /workspace/ampere-exts; \
-    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_EXL3}" = "true" ]; then \
-        echo "Building _exl3_C (sm_80)..." && \
-        mkdir -p /workspace/ampere-exts/exl3 && \
-        python3 csrc/exl3/build_standalone.py --out /workspace/ampere-exts/exl3 \
-            --build-dir /root/.cache/torch_extensions/exl3; \
-    else echo "Skipping _exl3_C"; fi
-
-# Ampere Marlin MoE decode/prefill:
-# vllm/model_executor/layers/fused_moe/experts/ampere_marlin/_ampere_marlin_C.abi3.so.
-# Gated at runtime by VLLM_AMPERE_MARLIN_DECODE_CUDA; vLLM runs without it.
-ARG VLLM_BUILD_AMPERE_MARLIN=true
-RUN --mount=type=cache,target=/root/.cache/torch_extensions \
-    set -e; \
-    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_AMPERE_MARLIN}" = "true" ]; then \
-        echo "Building _ampere_marlin_C (sm_80)..." && \
-        mkdir -p /workspace/ampere-exts/ampere_marlin && \
-        VLLM_AMPERE_MARLIN_BUILD=1 python3 csrc/ampere_marlin/build_standalone.py \
-            --out /workspace/ampere-exts/ampere_marlin \
-            --build-dir /root/.cache/torch_extensions/ampere_marlin; \
-    else echo "Skipping _ampere_marlin_C"; fi
-
-# GDN RecoverSSM record verify (ElectroHobo W4A16 recipe):
-# vllm/models/qwen4_exp/ampere/ops/gdn/_gdn_recover_C.abi3.so, soft-loaded when
-# VLLM_GDN_RECOVER=1. Built here, not at first boot: the runtime image carries
-# only a partial CUDA toolkit (no cusparse.h & friends that torch's
-# CUDAContext.h pulls in), so a JIT build there fails; this stage has the full
-# devel toolkit, exactly where _exl3_C and _ampere_marlin_C are built.
-ARG VLLM_BUILD_GDN_RECOVER=true
-RUN --mount=type=cache,target=/root/.cache/torch_extensions \
-    set -e; \
-    if [ "${vllm_target_device}" = "cuda" ] && [ "${VLLM_BUILD_GDN_RECOVER}" = "true" ]; then \
-        echo "Building _gdn_recover_C (sm_80)..." && \
-        mkdir -p /workspace/ampere-exts/gdn_recover && \
-        python3 csrc/gdn/build_standalone.py \
-            --out /workspace/ampere-exts/gdn_recover \
-            --build-dir /root/.cache/torch_extensions/gdn_recover; \
-    else echo "Skipping _gdn_recover_C"; fi
+# The optional Ampere (sm_80) native extensions are built in the separate
+# ampere-exts-build stage (not here) so they cache independently of `COPY . .`;
+# vllm-base copies them from there.
 
 # Copy extension wheels from extensions-build stage for later use
 COPY --from=extensions-build /tmp/ep_kernels_workspace/dist /tmp/ep_kernels_workspace/dist
@@ -1118,11 +1149,12 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist
     --mount=type=cache,target=/opt/uv/cache \
     /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" dist/*.whl
 
-# Place the optional Ampere (sm_80) native extensions built in the `build`
-# stage next to the Python modules that soft-load them by path. Absent when the
-# build args are off or the target is not CUDA; the loaders then fall back to
-# upstream kernels. The .so must match this image's torch (built in `build`).
-COPY --from=build /workspace/ampere-exts /tmp/ampere-exts
+# Place the optional Ampere (sm_80) native extensions built in the
+# ampere-exts-build stage next to the Python modules that soft-load them by
+# path. Absent when the build args are off or the target is not CUDA; the
+# loaders then fall back to upstream kernels. That stage is FROM base, so its
+# torch matches this image's (and the wheel installed above).
+COPY --from=ampere-exts-build /workspace/ampere-exts /tmp/ampere-exts
 # EXL3 native kernels (only used when serving an EXL3 checkpoint).
 RUN set -e; \
     PLATLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"; \
