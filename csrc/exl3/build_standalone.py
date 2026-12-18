@@ -38,6 +38,34 @@ SOURCES = (
 )
 
 
+def _apply_parallel_build(cuda_flags: list[str], cuda_version: str | None) -> list[str]:
+    """Honor MAX_JOBS / NVCC_THREADS the way setup.py's compute_num_jobs does.
+
+    MAX_JOBS is the total core budget; NVCC_THREADS the threads each nvcc call
+    uses (CUDA 11.2+).  torch.utils.cpp_extension reads MAX_JOBS for `ninja -j`,
+    so rewrite it to MAX_JOBS // NVCC_THREADS and add --threads to the CUDA
+    flags; the two multiply back to ~MAX_JOBS.  A single target arch
+    (TORCH_CUDA_ARCH_LIST=8.0 here) leaves nvcc threads little to split, so set
+    NVCC_THREADS=1 for the widest compile fan-out.
+    """
+    try:
+        max_jobs = int(os.environ.get("MAX_JOBS", ""))
+    except ValueError:
+        max_jobs = os.cpu_count() or 1
+    try:
+        nvcc_threads = int(os.environ.get("NVCC_THREADS", ""))
+    except ValueError:
+        nvcc_threads = 1
+    nvcc_threads = max(1, nvcc_threads)
+    parts = tuple(int(p) for p in (cuda_version or "").split(".")[:2] if p.isdigit())
+    if nvcc_threads > 1 and parts >= (11, 2):
+        cuda_flags = [*cuda_flags, f"--threads={nvcc_threads}"]
+    else:
+        nvcc_threads = 1
+    os.environ["MAX_JOBS"] = str(max(1, max_jobs // nvcc_threads))
+    return cuda_flags
+
+
 def build(out: Path, build_dir: Path, verbose: bool) -> None:
     # Never infer architectures from visible devices or initialise CUDA.
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -70,6 +98,7 @@ def build(out: Path, build_dir: Path, verbose: bool) -> None:
         "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_HALF2_OPERATORS__",
         *[f"-Xcompiler={flag}" for flag in maps],
     ]
+    cuda_flags = _apply_parallel_build(cuda_flags, torch.version.cuda)
     cpp_extension.load(
         name=NAME,
         sources=[str(HERE / source) for source in SOURCES],
