@@ -2632,6 +2632,10 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     model_config.original_max_model_len = -1
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    # Pin utilization below 1.0 so resolved_gpu_memory_utilization stays in the
+    # "can still be raised" range; on CUDA the extensible KV cache otherwise
+    # auto-enables and forces it to 1.0, switching the hint to "Use more GPUs".
+    vllm_config.cache_config.gpu_memory_utilization = 0.92
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = _single_stage_config(vllm_config, groups, 32)
     caplog_vllm.clear()
